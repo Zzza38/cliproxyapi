@@ -85,15 +85,17 @@ export function QuotaPoolPanel(props: QuotaPoolPanelProps) {
 
   const hasData = summary.total !== null;
   const rate = (value: number) => formatPoolRate(value, referenceUnits);
+  const { forecast } = summary;
 
   const poolEmptyValue =
     summary.poolEmptyAtMs === null
-      ? t('quota_pool.empty_never', { date: formatDate(span.endMs - 1, locale) })
+      ? forecast.source === null
+        ? '-'
+        : t('quota_pool.empty_never', { date: formatDate(span.endMs - 1, locale) })
       : summary.poolEmptyAtMs <= now
         ? t('quota_pool.empty_now')
         : formatWhen(summary.poolEmptyAtMs, now, locale);
 
-  const { forecast } = summary;
   const neuralMae = Math.min(
     forecast.backtestMae['neural-spend'] ?? Infinity,
     forecast.backtestMae['neural-tokens'] ?? Infinity
@@ -101,13 +103,13 @@ export function QuotaPoolPanel(props: QuotaPoolPanelProps) {
   const forecastRate = forecast.next24hPerHour === null ? '' : rate(forecast.next24hPerHour);
   const forecastLabel =
     forecast.source === 'window'
-      ? t('quota_pool.forecast_window', { rate: forecastRate })
+      ? `${t('quota_pool.burn', { hours: burnWindowHours })} · ${forecastRate}`
       : forecast.method === 'average'
         ? t('quota_pool.forecast_average', { rate: forecastRate })
         : t('quota_pool.forecast_neural', { rate: forecastRate });
   const forecastHint =
     forecast.source !== 'server'
-      ? t('quota_pool.forecast_window_hint', { hours: burnWindowHours })
+      ? undefined
       : forecast.method === 'average'
         ? t('quota_pool.forecast_average_hint', {
             days: forecast.backtestDays,
@@ -128,29 +130,42 @@ export function QuotaPoolPanel(props: QuotaPoolPanelProps) {
   const stats = hasData
     ? [
         { key: 'pool', label: t('quota_pool.pool_empty'), value: poolEmptyValue },
-        {
-          key: 'first',
-          label: t('quota_pool.first_empty'),
-          value: summary.firstEmpty ? (
-            <>
-              <span className={styles.identity} title={summary.firstEmpty.account.label}>
-                {summary.firstEmpty.account.label}
-              </span>
-              {summary.firstEmpty.atMs <= now
-                ? t('quota_pool.empty_now')
-                : t('quota_pool.in_duration', {
-                    duration: formatDuration(summary.firstEmpty.atMs - now, locale),
-                  })}
-            </>
-          ) : (
-            t('quota_pool.none')
-          ),
-        },
+        ...(summary.recentBurnEmptyAtMs === null
+          ? []
+          : [
+              {
+                key: 'recent',
+                label: t('quota_pool.empty_at_recent_burn'),
+                value: formatWhen(summary.recentBurnEmptyAtMs, now, locale),
+              },
+            ]),
+        ...(pool.accountCount <= 1
+          ? []
+          : [
+              {
+                key: 'first',
+                label: t('quota_pool.first_empty'),
+                value: summary.firstEmpty ? (
+                  <>
+                    <span className={styles.identity} title={summary.firstEmpty.account.label}>
+                      {summary.firstEmpty.account.label}
+                    </span>
+                    {summary.firstEmpty.atMs <= now
+                      ? t('quota_pool.empty_now')
+                      : t('quota_pool.in_duration', {
+                          duration: formatDuration(summary.firstEmpty.atMs - now, locale),
+                        })}
+                  </>
+                ) : (
+                  t('quota_pool.none')
+                ),
+              },
+            ]),
         {
           key: 'reset',
           label: t('quota_pool.next_reset'),
           value: summary.nextReset
-            ? `+${percent(summary.nextReset.added)} · ${formatWhen(summary.nextReset.atMs, now, locale)}`
+            ? `${forecast.source === null ? '' : `+${percent(summary.nextReset.added)} · `}${formatWhen(summary.nextReset.atMs, now, locale)}`
             : t('quota_pool.none'),
         },
         {

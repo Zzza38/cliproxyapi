@@ -574,6 +574,60 @@ describe('burn and projection', () => {
     expect(summarizePool(inputs, { ...options, futureUsage: 'none' }).poolEmptyAtMs).toBeNull();
   });
 
+  test('shows earlier depletion at recent burn and can project that rate', () => {
+    const input = account({
+      units: 100,
+      remaining: 80,
+      nextResetMs: NOW + 7 * 24 * H,
+      history: [
+        { atMs: NOW - 6 * H, value: 94 },
+        { atMs: NOW, value: 80 },
+      ],
+    });
+    const options = {
+      now: NOW,
+      span: { startMs: NOW - 6 * H, endMs: NOW + 10 * 24 * H },
+      burnWindowHours: 6,
+      serverForecast: {
+        startMs: NOW,
+        stepMs: H,
+        rates: [0.42],
+        method: 'average' as const,
+        backtestMae: {},
+        backtestDays: 0,
+        samples: 0,
+        skill: null,
+        generation: 0,
+        trainedAtMs: NOW,
+      },
+    };
+
+    const predicted = summarizePool([input], { ...options, futureUsage: 'same' });
+    expect(predicted.poolEmptyAtMs).toBeNull();
+    const expectedEmpty = NOW + (80 / (14 / 6)) * H;
+    expect(predicted.recentBurnEmptyAtMs).toBeCloseTo(expectedEmpty, 2);
+
+    const recent = summarizePool([input], { ...options, futureUsage: 'recent' });
+    expect(recent.forecast.source).toBe('window');
+    expect(recent.poolEmptyAtMs).toBeCloseTo(expectedEmpty, 2);
+    expect(recent.recentBurnEmptyAtMs).toBeNull();
+    expect(recent.nextReset?.added).toBe(100);
+    expect(valueAt(recent.projected, NOW + 36 * H)).toBe(0);
+
+    const earlierReset = summarizePool([{ ...input, nextResetMs: NOW + 20 * H }], {
+      ...options,
+      futureUsage: 'same',
+    });
+    expect(earlierReset.recentBurnEmptyAtMs).toBeNull();
+
+    const withoutHistory = summarizePool([{ ...input, history: [] }], {
+      ...options,
+      futureUsage: 'recent',
+    });
+    expect(withoutHistory.forecast.source).toBeNull();
+    expect(withoutHistory.projected).toEqual([]);
+  });
+
   test('derives drain-rate steps from the recorded and projected pool', () => {
     const drain = drainSeries(
       [
@@ -957,6 +1011,18 @@ describe('pool panel', () => {
     expect(markup).not.toContain('2.2M');
     expect(markup).toContain('>45%<');
     expect(renderToStaticMarkup(createElement(QuotaPoolPanel, props))).not.toContain('Tokens');
+  });
+
+  test('labels the recent burn estimate separately for a single account', () => {
+    const single = {
+      ...props.pool,
+      accountCount: 1,
+      summary: { ...props.pool.summary, recentBurnEmptyAtMs: NOW + 34 * H },
+    };
+    const markup = renderToStaticMarkup(createElement(QuotaPoolPanel, { ...props, pool: single }));
+    expect(markup).toContain('Forecast empty');
+    expect(markup).toContain('Empty at recent burn');
+    expect(markup).not.toContain('First account empty');
   });
 
   test('removes the numbered account-order list and its explanation', () => {

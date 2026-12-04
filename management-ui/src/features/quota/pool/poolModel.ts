@@ -35,11 +35,12 @@ export type PoolMode = (typeof POOL_MODES)[number];
 export const BURN_WINDOW_HOURS = [1, 3, 6] as const;
 export type BurnWindowHours = (typeof BURN_WINDOW_HOURS)[number];
 
-export const FUTURE_USAGE_OPTIONS = ['same', 'half', 'double', 'none'] as const;
+export const FUTURE_USAGE_OPTIONS = ['same', 'recent', 'half', 'double', 'none'] as const;
 export type FutureUsage = (typeof FUTURE_USAGE_OPTIONS)[number];
 
 export const FUTURE_USAGE_FACTOR: Record<FutureUsage, number> = {
   same: 1,
+  recent: 1,
   half: 0.5,
   double: 2,
   none: 0,
@@ -614,6 +615,8 @@ export interface PoolSummary {
   /** Per-account lines (recorded joined with projected), for the accounts overlay. */
   accountLines: { key: string; label: string; points: PoolPoint[] }[];
   poolEmptyAtMs: number | null;
+  /** Earlier depletion before the next reset, if the measured burn continues. */
+  recentBurnEmptyAtMs: number | null;
   firstEmpty: { atMs: number; account: PoolAccount } | null;
   nextReset: PoolResetEvent | null;
 }
@@ -630,6 +633,10 @@ export interface PoolOptions {
 export function summarizePool(accounts: PoolAccount[], options: PoolOptions): PoolSummary {
   const { now, span, burnWindowHours, futureUsage } = options;
   const known = accounts.filter((account) => account.remaining !== null);
+  const total =
+    known.length > 0
+      ? known.reduce((sum, account) => sum + (account.remaining as number), 0)
+      : null;
   const factor = FUTURE_USAGE_FACTOR[futureUsage];
 
   const burnPerHour = poolBurnRate(known, now, burnWindowHours);
@@ -651,18 +658,28 @@ export function summarizePool(accounts: PoolAccount[], options: PoolOptions): Po
   const recorded = sumPolylines(Array.from(recordedLines.values()));
 
   // Projected: from now (or the span start, when looking ahead) to the span end.
-  const nextResetAt = Math.min(...known.map((account) => account.nextResetMs ?? Infinity));
+  const nextResetAt = Math.min(
+    ...known.map((account) =>
+      account.nextResetMs !== null && account.nextResetMs > now ? account.nextResetMs : Infinity
+    )
+  );
   const horizon = Math.max(
     span.endMs,
     now,
     Number.isFinite(nextResetAt) ? nextResetAt + RESET_GROUP_MS : now
   );
-  const demand = poolDemand(options.serverForecast ?? null, burnPerHour, now);
+  const demand = poolDemand(
+    futureUsage === 'recent' ? null : (options.serverForecast ?? null),
+    burnPerHour,
+    now
+  );
   const forecast = projectPool(known, scaleDemand(demand.schedule, factor), now, horizon);
   const projections = forecast.accounts;
   const projectedStart = Math.max(now, span.startMs);
   const projectedLines = projections.map((projection) =>
-    clipPolyline(projection.points, projectedStart, span.endMs)
+    futureUsage === 'recent' && burnPerHour === null
+      ? []
+      : clipPolyline(projection.points, projectedStart, span.endMs)
   );
   const projected = sumPolylines(projectedLines);
 
@@ -698,13 +715,21 @@ export function summarizePool(accounts: PoolAccount[], options: PoolOptions): Po
             .reduce((sum, reset) => sum + reset.added, 0),
         };
 
+  const recentBurnEmptyAtMs =
+    futureUsage === 'same' &&
+    demand.info.source === 'server' &&
+    known.length === accounts.length &&
+    total !== null &&
+    total > EPSILON &&
+    burnPerHour !== null &&
+    burnPerHour > 0
+      ? now + (total / burnPerHour) * HOUR_MS
+      : Infinity;
+
   return {
     accounts,
     knownCount: known.length,
-    total:
-      known.length > 0
-        ? known.reduce((sum, account) => sum + (account.remaining as number), 0)
-        : null,
+    total,
     capacity: known.reduce((sum, account) => sum + account.units, 0),
     burnPerHour,
     forecast: demand.info,
@@ -719,6 +744,10 @@ export function summarizePool(accounts: PoolAccount[], options: PoolOptions): Po
       points: [...(recordedLines.get(account.key) ?? []), ...projectedLines[index]],
     })),
     poolEmptyAtMs,
+    recentBurnEmptyAtMs:
+      recentBurnEmptyAtMs < Math.min(nextResetAt, poolEmptyAtMs ?? Infinity, span.endMs)
+        ? recentBurnEmptyAtMs
+        : null,
     firstEmpty,
     nextReset,
   };
