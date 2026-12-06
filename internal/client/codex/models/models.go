@@ -4,6 +4,7 @@ package models
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -163,6 +164,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		result = append(result, entry)
 	}
 
+	result = collapseGeminiNeonEffortModels(result)
 	applyCodexClientNonTemplatePriorities(result, templates)
 
 	sort.SliceStable(result, func(i, j int) bool {
@@ -170,6 +172,31 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 	})
 
 	return result
+}
+
+// Codex sends the selected reasoning effort on the base model request.
+// Keep a standalone variant selectable if the base model lacks its effort.
+func collapseGeminiNeonEffortModels(models []map[string]any) []map[string]any {
+	const base = "gemini-4-neon"
+	for _, model := range models {
+		if stringModelValue(model, "slug") != base || stringModelValue(model, "visibility") != "list" {
+			continue
+		}
+		levels, _ := model["supported_reasoning_levels"].([]any)
+		return slices.DeleteFunc(models, func(candidate map[string]any) bool {
+			effort, ok := strings.CutPrefix(stringModelValue(candidate, "slug"), base+"-")
+			switch effort {
+			case "low", "medium", "high", "xhigh":
+				return ok && slices.ContainsFunc(levels, func(raw any) bool {
+					level, _ := raw.(map[string]any)
+					return stringModelValue(level, "effort") == effort
+				})
+			default:
+				return false
+			}
+		})
+	}
+	return models
 }
 
 func maxCodexClientTemplatePriority(templates map[string]map[string]any) int {

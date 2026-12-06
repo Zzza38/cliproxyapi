@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -589,6 +590,63 @@ func TestCodexClientModelsResponseUsesProvidedCapabilitiesForNewHomeModel(t *tes
 		if !ok || stringModelValue(level, "effort") != want {
 			t.Fatalf("supported_reasoning_levels[%d] = %#v, want %q", index, rawLevels[index], want)
 		}
+	}
+}
+
+func TestCodexClientModelsResponseCollapsesGeminiNeonEffortVariants(t *testing.T) {
+	const base = "gemini-4-neon"
+	for _, tc := range []struct {
+		name   string
+		levels []string
+		want   []string
+	}{
+		{
+			name:   "all efforts on base",
+			levels: []string{"low", "medium", "high", "xhigh"},
+			want:   []string{base},
+		},
+		{
+			name:   "base does not offer xhigh",
+			levels: []string{"low", "medium", "high"},
+			want:   []string{base, base + "-xhigh"},
+		},
+		{
+			name: "no base",
+			want: []string{base + "-high", base + "-low", base + "-medium", base + "-xhigh"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			available := []map[string]any{
+				{"id": base + "-low", "display_name": "Gemini 4 Neon"},
+				{"id": base + "-medium", "display_name": "Gemini 4 Neon"},
+				{"id": base + "-high", "display_name": "Gemini 4 Neon"},
+				{"id": base + "-xhigh", "display_name": "Gemini 4 Neon"},
+			}
+			if tc.levels != nil {
+				available = append(available, map[string]any{
+					"id": base, "display_name": "Gemini 4 Neon",
+					"thinking": &registry.ThinkingSupport{Levels: tc.levels},
+				})
+			}
+			response := BuildResponse(available, nil, false)
+			var slugs []string
+			for _, model := range response["models"].([]map[string]any) {
+				slugs = append(slugs, stringModelValue(model, "slug"))
+				if stringModelValue(model, "slug") == base {
+					var efforts []string
+					for _, raw := range model["supported_reasoning_levels"].([]any) {
+						efforts = append(efforts, stringModelValue(raw.(map[string]any), "effort"))
+					}
+					if !slices.Equal(efforts, tc.levels) {
+						t.Errorf("base efforts = %v, want %v", efforts, tc.levels)
+					}
+				}
+			}
+			slices.Sort(slugs)
+			if !slices.Equal(slugs, tc.want) {
+				t.Fatalf("catalog slugs = %v, want %v", slugs, tc.want)
+			}
+		})
 	}
 }
 
