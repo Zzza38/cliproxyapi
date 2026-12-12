@@ -2077,3 +2077,47 @@ func TestCodexClientModelsResponse_DoesNotAdvertiseImageDetailOriginalForClaudeO
 		}
 	}
 }
+
+func TestCodexPersistentModeCatalog(t *testing.T) {
+	available := []map[string]any{
+		{"id": "gpt-6.2-sol"}, {"id": "gpt-6.2-astra"}, {"id": "gpt-6.3-astra"},
+		{"id": "gpt-6-chat-thinking"}, {"id": "custom-model"},
+	}
+	entries := BuildResponse(available, nil, false)["models"].([]map[string]any)
+	if len(entries) != len(available) {
+		t.Fatalf("got %d entries", len(entries))
+	}
+	for _, entry := range entries {
+		slug := entry["slug"].(string)
+		messages := entry["model_messages"].(map[string]any)
+		got := stringModelValue(messages, "persistent_instructions") != ""
+		want := slug != "gpt-6-chat-thinking" && slug != "custom-model"
+		if got != want {
+			t.Errorf("%s persistent instructions present = %v, want %v", slug, got, want)
+		}
+	}
+}
+
+func TestCodexPersistentModeTemplate(t *testing.T) {
+	budget := map[string]any{"budget_seconds": 3600}
+	templates := map[string]map[string]any{
+		"gpt-6.3-astra": {"model_messages": map[string]any{"persistent_instructions": "current", "persistent_turn_budget": budget}},
+		"gpt-6.1-sol":   {"model_messages": map[string]any{"persistent_instructions": "legacy"}},
+	}
+	messages := map[string]any{"persistent_instructions": nil, "instructions_template": "original"}
+	entry := map[string]any{"model_messages": messages}
+	applyCodexPersistentMode(entry, "gpt-6.2-sol", templates)
+	if messages["persistent_instructions"] != "current" || messages["instructions_template"] != "original" {
+		t.Fatal("missing fallback or changed base prompt")
+	}
+	copied := messages["persistent_turn_budget"].(map[string]any)
+	copied["budget_seconds"] = 60
+	if budget["budget_seconds"] != 3600 {
+		t.Fatal("catalog budget mutated")
+	}
+	messages["persistent_instructions"] = "native"
+	applyCodexPersistentMode(entry, "gpt-6.2-sol", templates)
+	if messages["persistent_instructions"] != "native" || copied["budget_seconds"] != 60 {
+		t.Fatal("overrode native persistent mode")
+	}
+}

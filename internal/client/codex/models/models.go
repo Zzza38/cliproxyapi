@@ -127,6 +127,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		if template, ok := templates[metadataID]; ok {
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
+			applyCodexPersistentMode(entry, metadataID, templates)
 			info := registry.LookupModelInfo(id)
 			applyCodexClientModelCapabilities(entry, id, metadataID, info, providersForModel, clientVersion)
 			applyCodexClientDisplayName(entry, model)
@@ -154,6 +155,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 
 		entry := cloneCodexClientModelMap(defaultTemplate)
 		applyCodexClientModelMetadata(entry, id, model, optimizeMultiAgentV2, clientVersion)
+		applyCodexPersistentMode(entry, metadataID, templates)
 		applyCodexClientMaxTokens(entry, model)
 		applyCodexClientSearchToolSupport(entry, id, false, searchToolProvidersForModel, toolSearchCapabilityForModel)
 		applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
@@ -606,6 +608,35 @@ func nullCodexClientRequiredOptions(entry map[string]any) {
 	}
 	entry["upgrade"] = nil
 	entry["availability_nux"] = nil
+}
+
+// Some catalogs omit persistent mode for these models even when they include
+// a full model template. Keep the prompt and optional budget from one source.
+func applyCodexPersistentMode(entry map[string]any, metadataID string, templates map[string]map[string]any) {
+	switch metadataID {
+	case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra":
+	default:
+		return
+	}
+	messages, _ := entry["model_messages"].(map[string]any)
+	if stringModelValue(messages, "persistent_instructions") != "" {
+		return
+	}
+	for _, slug := range []string{"gpt-6.3-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.5"} {
+		source, _ := templates[slug]["model_messages"].(map[string]any)
+		if stringModelValue(source, "persistent_instructions") == "" {
+			continue
+		}
+		if messages == nil {
+			messages = make(map[string]any)
+			entry["model_messages"] = messages
+		}
+		messages["persistent_instructions"] = source["persistent_instructions"]
+		if budget := source["persistent_turn_budget"]; budget != nil && messages["persistent_turn_budget"] == nil {
+			messages["persistent_turn_budget"] = cloneCodexClientModelValue(budget)
+		}
+		return
+	}
 }
 
 const codexClientFallbackInstructions = "You are Codex, a coding agent. You and the user share one workspace."
