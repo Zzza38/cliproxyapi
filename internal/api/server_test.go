@@ -2424,6 +2424,120 @@ func TestHomeCodexClientModels_DevinDisplayName(t *testing.T) {
 	}
 }
 
+func TestHomeCodexClientModels_UsesExplicitUltrafastTier(t *testing.T) {
+	entries, err := decodeHomeModels([]byte(`{
+		"codex": [
+			{"id":"gpt-6-sol","service_tiers":[{"id":"ultrafast","name":"Ultrafast"}]},
+			{"id":"gpt-6-luna"}
+		],
+		"openai": [{"id":"gpt-6-sol"}]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		models = append(models, formatHomeCodexModel(entry))
+	}
+	catalog := codexmodels.BuildResponse(models, nil, false)["models"].([]map[string]any)
+	if len(catalog) != 2 {
+		t.Fatalf("got %d models, want 2", len(catalog))
+	}
+	for _, model := range catalog {
+		slug := model["slug"].(string)
+		if got, want := codexmodels.UltrafastTier(model) != nil, slug == "gpt-6-sol"; got != want {
+			t.Errorf("%s advertises Ultrafast = %t, want %t", slug, got, want)
+		}
+	}
+}
+
+func TestCodexClientModelsEndpoint_AdvertisesUltrafastPerAccountAndModel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/models" || r.URL.Query().Get("client_version") != "0.170.0" {
+			t.Errorf("unexpected upstream request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch r.Header.Get("Authorization") {
+		case "Bearer capable":
+			if got := r.Header.Get("ChatGPT-Account-Id"); got != "capable" {
+				t.Errorf("account header = %q, want capable", got)
+			}
+			_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6-sol","service_tiers":[{"id":"ultrafast","name":"Ultrafast","description":"Upstream tier"}]},{"slug":"gpt-6-luna","additional_speed_tiers":["ultrafast"]}]}`)
+		case "Bearer standard":
+			_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6-sol","service_tiers":[{"id":"priority"}]},{"slug":"gpt-6-luna"}]}`)
+		default:
+			t.Error("unexpected upstream credential")
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer upstream.Close()
+
+	server := newTestServer(t)
+	manager := server.handlers.AuthManager
+	manager.RegisterExecutor(executor.NewCodexAutoExecutor(server.cfg))
+	reg := registry.GetGlobalRegistry()
+	for _, tc := range []struct {
+		account string
+		models  []*registry.ModelInfo
+	}{
+		{"capable", []*registry.ModelInfo{{ID: "gpt-6-sol"}}},
+		{"standard", []*registry.ModelInfo{{ID: "gpt-6-sol"}, {ID: "gpt-6-luna"}}},
+	} {
+		id := t.Name() + "/" + tc.account
+		_, err := manager.Register(context.Background(), &auth.Auth{
+			ID:         id,
+			Provider:   "codex",
+			Attributes: map[string]string{"base_url": upstream.URL},
+			Metadata:   map[string]any{"access_token": tc.account, "account_id": tc.account},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		reg.RegisterClient(id, "codex", tc.models)
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+
+	getCatalog := func() map[string]map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/v1/models?client_version=0.170.0", nil)
+		req.Header.Set("Authorization", "Bearer test-key")
+		recorder := httptest.NewRecorder()
+		server.engine.ServeHTTP(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body)
+		}
+		var payload struct {
+			Models []map[string]any `json:"models"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		out := make(map[string]map[string]any)
+		for _, model := range payload.Models {
+			out[model["slug"].(string)] = model
+		}
+		return out
+	}
+	catalog := getCatalog()
+	if got := codexmodels.UltrafastTier(catalog["gpt-6-sol"]); got["description"] != "Upstream tier" {
+		t.Fatalf("gpt-6-sol Ultrafast tier = %v", got)
+	}
+	if got := codexmodels.UltrafastTier(catalog["gpt-6-luna"]); got != nil {
+		t.Fatalf("gpt-6-luna should only use its registered account, got %v", got)
+	}
+
+	capable, _ := manager.GetByID(t.Name() + "/capable")
+	capable.Disabled = true
+	if _, err := manager.Update(context.Background(), capable); err != nil {
+		t.Fatal(err)
+	}
+	catalog = getCatalog()
+	if got := catalog["gpt-6-sol"]; got == nil || codexmodels.UltrafastTier(got) != nil {
+		t.Fatalf("gpt-6-sol should be listed without Ultrafast after disabling the account")
+	}
+}
+
 func TestCodexClientModelsEndpoint_FiltersMaxAndUltraForOlderClientVersion(t *testing.T) {
 	clientID := "codex-client-version-filter-test"
 	modelRegistry := registry.GetGlobalRegistry()

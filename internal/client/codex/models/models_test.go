@@ -1831,36 +1831,31 @@ func assertCodexNullableFieldCleared(t *testing.T, entry map[string]any, key str
 }
 
 func TestCodexClientModelsResponse_UltrafastServiceTier(t *testing.T) {
-	for _, tc := range []struct {
-		model     string
-		providers []string
-		want      bool
-	}{
-		{"gpt-6.1-sol", []string{"codex"}, true},
-		{"gpt-6-astra", []string{"codex"}, true},
-		{"account/gpt-6.1-sol", []string{"codex"}, true},
-		{"gpt-6-sol", []string{"codex"}, false},
-		{"gpt-6.1-sol", []string{"openai-compatibility"}, false},
-		{"gpt-6-astra", []string{"codex", "openai-compatibility"}, false},
-	} {
-		t.Run(tc.model+fmt.Sprint(tc.providers), func(t *testing.T) {
-			resp := BuildResponseForClient([]map[string]any{{"id": tc.model}}, func(string) []string { return tc.providers }, false, "0.166.0")
-			entries := resp["models"].([]map[string]any)
-			if len(entries) != 1 {
-				t.Fatalf("models = %d, want 1", len(entries))
-			}
-			count := 0
-			for _, raw := range entries[0]["service_tiers"].([]any) {
-				tier := raw.(map[string]any)
-				if tier["id"] == "ultrafast" {
-					count++
-					if tier["name"] != "Ultrafast" {
-						t.Errorf("name = %v, want Ultrafast", tier["name"])
+	for _, id := range []string{"gpt-6.1-sol", "gpt-6-astra", "account/gpt-6.1-sol", "gpt-6-sol"} {
+		t.Run(id, func(t *testing.T) {
+			model := map[string]any{"id": id}
+			for _, eligible := range []bool{false, true} {
+				if eligible {
+					model["service_tiers"] = []any{map[string]any{"id": "ultrafast"}}
+				}
+				resp := BuildResponseForClient([]map[string]any{model}, func(string) []string { return []string{"codex"} }, false, "0.166.0")
+				entries := resp["models"].([]map[string]any)
+				if len(entries) != 1 {
+					t.Fatalf("models = %d, want 1", len(entries))
+				}
+				count := 0
+				for _, raw := range entries[0]["service_tiers"].([]any) {
+					tier := raw.(map[string]any)
+					if tier["id"] == "ultrafast" {
+						count++
+						if tier["name"] != "Ultrafast" {
+							t.Errorf("name = %v, want Ultrafast", tier["name"])
+						}
 					}
 				}
-			}
-			if (count == 1) != tc.want || count > 1 {
-				t.Errorf("Ultrafast tiers = %d, want advertised %v", count, tc.want)
+				if (count == 1) != eligible || count > 1 {
+					t.Errorf("Ultrafast tiers = %d, want advertised %v", count, eligible)
+				}
 			}
 		})
 	}

@@ -652,7 +652,8 @@ func codexServiceTierIDs(metadata map[string]any) []string {
 	for _, rawTier := range rawTiers {
 		tier, _ := rawTier.(map[string]any)
 		tierID := mapString(tier, "id")
-		if tierID == "" {
+		// This list uses shared templates, which contain no account entitlements.
+		if tierID == "" || strings.EqualFold(tierID, "ultrafast") {
 			continue
 		}
 		if _, exists := seen[tierID]; exists {

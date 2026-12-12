@@ -1,6 +1,8 @@
 package openai
 
 import (
+	"context"
+
 	codexmodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/models"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
@@ -11,6 +13,10 @@ func (h *OpenAIAPIHandler) codexClientModelsResponse(clientVersion ...string) ma
 	if len(clientVersion) > 0 {
 		version = clientVersion[0]
 	}
+	return h.codexClientModelsResponseWithContext(context.Background(), version)
+}
+
+func (h *OpenAIAPIHandler) codexClientModelsResponseWithContext(ctx context.Context, version string) map[string]any {
 	optimizeMultiAgentV2 := false
 	var applyPatchCapabilityForModel codexmodels.ApplyPatchCapabilityForModelFunc
 	if h != nil {
@@ -26,7 +32,22 @@ func (h *OpenAIAPIHandler) codexClientModelsResponse(clientVersion ...string) ma
 		toolSearchCapabilityForModel = h.SupportsNativeToolSearchModel
 	}
 	modelRegistry := registry.GetGlobalRegistry()
-	return codexmodels.BuildResponseForClientWithToolCapabilities(h.Models(), modelRegistry.GetModelProviders, modelRegistry.GetResponsesWebSearchCapability, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, version)
+	models := h.Models()
+	if h.BaseAPIHandler != nil && h.AuthManager != nil {
+		ids := make([]string, 0, len(models))
+		for _, model := range models {
+			if id, ok := model["id"].(string); ok {
+				ids = append(ids, id)
+			}
+		}
+		tiers := h.AuthManager.CodexUltrafastTiers(ctx, ids, version)
+		for _, model := range models {
+			if id, ok := model["id"].(string); ok && tiers[id] != nil {
+				model["service_tiers"] = []any{tiers[id]}
+			}
+		}
+	}
+	return codexmodels.BuildResponseForClientWithToolCapabilities(models, modelRegistry.GetModelProviders, modelRegistry.GetResponsesWebSearchCapability, applyPatchCapabilityForModel, toolSearchCapabilityForModel, optimizeMultiAgentV2, version)
 }
 
 // CodexClientModelsResponse builds a Codex client model response.

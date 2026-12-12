@@ -867,6 +867,9 @@ func formatHomeCodexModel(entry homeModelEntry) map[string]any {
 	if entry.thinking != nil {
 		model["thinking"] = entry.thinking
 	}
+	if entry.ultrafastTier != nil {
+		model["service_tiers"] = []any{entry.ultrafastTier}
+	}
 	return model
 }
 
@@ -928,6 +931,7 @@ type homeModelEntry struct {
 	maxContextLength       int
 	maxCompletionTokens    int
 	thinking               *registry.ThinkingSupport
+	ultrafastTier          map[string]any
 	providers              []string
 	nativeCapabilityRoutes []registry.NativeCapabilityRoute
 }
@@ -1238,6 +1242,7 @@ func decodeHomeModels(raw []byte) ([]homeModelEntry, error) {
 				continue
 			}
 			nativeCapabilities := homeModelNativeCapabilities(model)
+			ultrafastTier := codexmodels.UltrafastTier(model)
 			route := registry.NativeCapabilityRoute{
 				Provider:           provider,
 				NativeCapabilities: nativeCapabilities,
@@ -1259,6 +1264,9 @@ func decodeHomeModels(raw []byte) ([]homeModelEntry, error) {
 			if index, ok := indexByID[id]; ok {
 				out[index].providers = appendUniqueHomeProvider(out[index].providers, provider)
 				out[index].nativeCapabilityRoutes = append(out[index].nativeCapabilityRoutes, route)
+				if out[index].ultrafastTier == nil {
+					out[index].ultrafastTier = ultrafastTier
+				}
 				if out[index].created <= 0 && created > 0 {
 					out[index].created = created
 				}
@@ -1293,6 +1301,7 @@ func decodeHomeModels(raw []byte) ([]homeModelEntry, error) {
 				maxContextLength:       maxContextLength,
 				maxCompletionTokens:    maxCompletionTokens,
 				thinking:               thinking,
+				ultrafastTier:          ultrafastTier,
 				providers:              appendUniqueHomeProvider(nil, provider),
 				nativeCapabilityRoutes: []registry.NativeCapabilityRoute{route},
 			})
