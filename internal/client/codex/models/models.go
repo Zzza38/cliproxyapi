@@ -127,7 +127,6 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		if template, ok := templates[metadataID]; ok {
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
-			applyCodexPersistentMode(entry, metadataID, templates)
 			info := registry.LookupModelInfo(id)
 			applyCodexClientModelCapabilities(entry, id, metadataID, info, providersForModel, clientVersion)
 			applyCodexClientDisplayName(entry, model)
@@ -143,6 +142,7 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			applyUltrafastTier(entry, model)
 			applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
 			sanitizeCodexClientReasoningMetadata(entry, clientVersion)
+			applyCodexPersistentMode(entry, metadataID, templates, providersForModel, clientVersion)
 			applyCodexClientVisibilityOverride(entry, id)
 			if optimizeMultiAgentV2 {
 				entry["multi_agent_version"] = "v2"
@@ -155,12 +155,12 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 
 		entry := cloneCodexClientModelMap(defaultTemplate)
 		applyCodexClientModelMetadata(entry, id, model, optimizeMultiAgentV2, clientVersion)
-		applyCodexPersistentMode(entry, metadataID, templates)
 		applyCodexClientMaxTokens(entry, model)
 		applyCodexClientSearchToolSupport(entry, id, false, searchToolProvidersForModel, toolSearchCapabilityForModel)
 		applyUltrafastTier(entry, model)
 		applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
 		sanitizeCodexClientReasoningMetadata(entry, clientVersion)
+		applyCodexPersistentMode(entry, metadataID, templates, providersForModel, clientVersion)
 		applyCodexClientVisibilityOverride(entry, id)
 		applyCodexClientDevinDisplayName(entry, id, model, providersForModel)
 		applyCodexClientApplyPatchCapability(entry, id, applyPatchCapabilityForModel)
@@ -611,14 +611,25 @@ func nullCodexClientRequiredOptions(entry map[string]any) {
 	entry["availability_nux"] = nil
 }
 
-// Some catalogs omit persistent mode for these models even when they include
-// a full model template. Keep the prompt and optional budget from one source.
-func applyCodexPersistentMode(entry map[string]any, metadataID string, templates map[string]map[string]any) {
-	switch metadataID {
-	case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra":
-	default:
+// Add Persistent after normalizing the model's ordinary reasoning levels so
+// provider metadata cannot remove the client mode or make it the default.
+func applyCodexPersistentMode(entry map[string]any, metadataID string, templates map[string]map[string]any, providers ProvidersForModelFunc, clientVersion string) {
+	if !registry.CodexSupportsPersistent(metadataID) || !isPureCodexProvider(stringModelValue(entry, "slug"), providers) {
 		return
 	}
+	applyCodexPersistentInstructions(entry, templates)
+	levels, _ := entry["supported_reasoning_levels"].([]any)
+	if len(levels) == 0 || !supportsExtendedReasoningLevels(clientVersion) {
+		return
+	}
+	entry["supported_reasoning_levels"] = append(levels, map[string]any{
+		"effort":      "persistent",
+		"description": "Keep working on the task and follow up until it is complete. May use more quota.",
+	})
+}
+
+// Keep the instructions and optional budget from one source.
+func applyCodexPersistentInstructions(entry map[string]any, templates map[string]map[string]any) {
 	messages, _ := entry["model_messages"].(map[string]any)
 	if stringModelValue(messages, "persistent_instructions") != "" {
 		return

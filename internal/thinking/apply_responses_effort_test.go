@@ -138,3 +138,23 @@ func TestApplyThinkingNativeResponsesRespectsModelCapabilities(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexPersistentWireEffort(t *testing.T) {
+	for _, updates := range []bool{false, true} {
+		for _, format := range []string{"openai-response", "codex"} {
+			info := &registry.ModelInfo{ID: "gpt-6.3-astra", Type: "openai", SupportConfigurationUpdate: updates, Thinking: &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "max"}}}
+			body := []byte(`{"reasoning":{"effort":"disabled"}}`)
+			if updates {
+				body = []byte(`{"reasoning":{"effort":"disabled"},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`)
+			}
+			got, err := thinking.ApplyThinkingWithModelInfo(body, nil, info.ID, format, "codex", "codex", info)
+			if err != nil || !bytes.Equal(got, body) {
+				t.Errorf("%s updates=%v: got %s, %v", format, updates, got, err)
+			}
+			info.ID = "unrelated-model"
+			if _, err := thinking.ApplyThinkingWithModelInfo(body, nil, info.ID, format, "codex", "codex", info); err == nil {
+				t.Errorf("%s updates=%v: accepted disabled for unrelated model", format, updates)
+			}
+		}
+	}
+}

@@ -68,6 +68,24 @@ func CodexClientModelUsesResponsesLite(slug string) bool {
 	return codexClientCatalogStore.responsesLiteMap[slug]
 }
 
+// CodexSupportsPersistent identifies models that support Codex's Persistent effort.
+func CodexSupportsPersistent(slug string) bool {
+	slug = strings.ToLower(strings.TrimSpace(slug))
+	if _, base, ok := strings.Cut(slug, "/"); ok {
+		slug = base
+	}
+	switch slug {
+	case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra":
+		return true
+	}
+	for _, level := range CodexClientModelThinkingLevels(slug) {
+		if strings.EqualFold(level, "persistent") {
+			return true
+		}
+	}
+	return false
+}
+
 // CodexClientModelThinkingLevels returns a copy of the supported reasoning
 // levels for slug in the active Codex client model catalog, or nil if absent.
 func CodexClientModelThinkingLevels(slug string) []string {

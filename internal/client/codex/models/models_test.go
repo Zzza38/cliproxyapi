@@ -2101,7 +2101,7 @@ func TestCodexPersistentModeTemplate(t *testing.T) {
 	}
 	messages := map[string]any{"persistent_instructions": nil, "instructions_template": "original"}
 	entry := map[string]any{"model_messages": messages}
-	applyCodexPersistentMode(entry, "gpt-6.2-sol", templates)
+	applyCodexPersistentInstructions(entry, templates)
 	if messages["persistent_instructions"] != "current" || messages["instructions_template"] != "original" {
 		t.Fatal("missing fallback or changed base prompt")
 	}
@@ -2111,8 +2111,35 @@ func TestCodexPersistentModeTemplate(t *testing.T) {
 		t.Fatal("catalog budget mutated")
 	}
 	messages["persistent_instructions"] = "native"
-	applyCodexPersistentMode(entry, "gpt-6.2-sol", templates)
+	applyCodexPersistentInstructions(entry, templates)
 	if messages["persistent_instructions"] != "native" || copied["budget_seconds"] != 60 {
 		t.Fatal("overrode native persistent mode")
+	}
+}
+
+func TestCodexPersistentEffort(t *testing.T) {
+	for _, tc := range []struct {
+		id, provider, version string
+		want                  int
+	}{
+		{"gpt-6.2-sol", "codex", "0.177.3", 1},
+		{"gpt-6.2-astra", "codex", "0.177.3", 1},
+		{"account/gpt-6.3-astra", "codex", "0.177.3", 1},
+		{"gpt-6.3-astra", "codex", "0.137.0", 0},
+		{"gpt-6.3-astra", "openai-compatibility", "0.177.3", 0},
+		{"custom-model", "codex", "0.177.3", 0},
+	} {
+		model := map[string]any{"id": tc.id, "thinking": &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}}
+		entries := BuildResponseForClient([]map[string]any{model}, func(string) []string { return []string{tc.provider} }, false, tc.version)["models"].([]map[string]any)
+		entry := entries[0]
+		count := 0
+		for _, level := range entry["supported_reasoning_levels"].([]any) {
+			if level.(map[string]any)["effort"] == "persistent" {
+				count++
+			}
+		}
+		if count != tc.want || entry["default_reasoning_level"] != "medium" {
+			t.Errorf("%+v: got %d persistent, default %v", tc, count, entry["default_reasoning_level"])
+		}
 	}
 }

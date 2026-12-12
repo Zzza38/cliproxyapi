@@ -129,6 +129,13 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 		config.Level = ""
 	}
 
+	// Codex exposes Persistent in the picker but sends "disabled" in Responses
+	// requests and configuration updates. It is distinct from "none".
+	if config.Mode == ModeLevel && config.Level == "disabled" && !fromSuffix && toFormat == "codex" && isResponsesFormat(fromFormat) &&
+		(registry.CodexSupportsPersistent(model) || registry.CodexSupportsPersistent(modelInfo.MetadataModelID)) {
+		return &config, nil
+	}
+
 	if len(support.Levels) > 0 && config.Mode == ModeLevel {
 		if !isLevelSupported(string(config.Level), support.Levels) {
 			if allowClampUnsupported {
