@@ -242,6 +242,7 @@ func decodeHomeDispatchError(raw []byte) error {
 		cooldownErr := &homeDispatchRetryAfterError{cause: result}
 		if detail.RetryAfterMS > 0 {
 			cooldownErr.retryAfter = time.Duration(detail.RetryAfterMS) * time.Millisecond
+			cooldownErr.resetAt = time.Now().Add(cooldownErr.retryAfter)
 		}
 		if detail.RequestRetry != nil && *detail.RequestRetry >= 0 {
 			cooldownErr.requestRetry = *detail.RequestRetry

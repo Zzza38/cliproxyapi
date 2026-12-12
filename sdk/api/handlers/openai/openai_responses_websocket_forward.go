@@ -25,6 +25,7 @@ import (
 
 type responsesWebsocketForwardOptions struct {
 	poolQuota                bool
+	modelName                string
 	preserveCompletionOutput func() bool
 	duplexStream             func() bool
 	toolCacheTurn            *responsesWebsocketToolCacheTurn
@@ -108,7 +109,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, websocket.ErrCloseSent
 		}
 
-		errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, errMsg, nil)
+		terminalErrMsg := errMsg
+		if formatted, ok := formatResponsesCodexQuotaError(c, opts.modelName, errMsg); ok {
+			terminalErrMsg = formatted
+		}
+		errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, terminalErrMsg, nil)
 		if wrote {
 			log.Infof(
 				"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
@@ -284,7 +289,11 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 						}
 						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, websocket.ErrCloseSent
 					}
-					errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, payloadErrMsg, payloads[i])
+					terminalPayload := payloads[i]
+					if isResponsesQuotaExhaustedError(payloadErrMsg) {
+						terminalPayload = sanitizeCodexQuotaWebsocketPayload(terminalPayload)
+					}
+					errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, payloadErrMsg, terminalPayload)
 					if wrote {
 						log.Infof(
 							"responses websocket: downstream_out id=%s type=%d event=%s payload=%s",
@@ -381,8 +390,18 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 		return true
 	}
 	status := responsesWebsocketErrorStatus(errMsg)
-	if status == http.StatusTooManyRequests || isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
+	if isResponsesQuotaExhaustedError(errMsg) || isResponsesWebsocketQuotaOrCooldownError(errMsg.Error) {
 		return true
+	}
+	if status == http.StatusTooManyRequests {
+		var transient interface{ IsTransientRateLimit() bool }
+		if errors.As(errMsg.Error, &transient) && transient.IsTransientRateLimit() {
+			return false
+		}
+		if errMsg.Error == nil {
+			return true
+		}
+		return !strings.EqualFold(ojson.Get(errMsg.Error.Error(), "error.code").String(), "rate_limit_exceeded")
 	}
 	return clienterror.IsRequestFault(status, errMsg.Error)
 }
@@ -749,6 +768,9 @@ func websocketJSONPayloadsFromChunk(chunk []byte) [][]byte {
 }
 
 func buildResponsesWebsocketErrorPayload(errMsg *interfaces.ErrorMessage) ([]byte, error) {
+	if formatted, ok := formatResponsesCodexQuotaError(nil, "", errMsg); ok {
+		errMsg = formatted
+	}
 	status := http.StatusInternalServerError
 	errText := http.StatusText(status)
 	if errMsg != nil {

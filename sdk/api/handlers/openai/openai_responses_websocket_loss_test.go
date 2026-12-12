@@ -895,8 +895,8 @@ func TestResponsesWebsocketEarly429RetriesAnotherCredentialWithoutClosingDownstr
 				if got := int(ojson.GetBytesNoCopy(frame4, "error.resets_in_seconds").Int()); got != 600 {
 					t.Fatalf("frame4 error.resets_in_seconds = %d, want 600: %s", got, frame4)
 				}
-				if got := ojson.GetBytesNoCopy(frame4, "headers.Retry-After").String(); got == "" {
-					t.Fatalf("frame4 headers.Retry-After is empty: %s", frame4)
+				if ojson.GetBytesNoCopy(frame4, "headers.Retry-After").Exists() {
+					t.Fatalf("frame4 should omit Retry-After on exhausted quota: %s", frame4)
 				}
 				if _, extraFrame, errAfter := conn3.ReadMessage(); errAfter == nil {
 					t.Fatalf("expected socket close after terminal 429 error frame, got frame: %s", extraFrame)
@@ -1050,7 +1050,7 @@ func TestResponsesWebsocketTerminal429WhenAllCredentialsExhaustedOrCooling(t *te
 	}
 
 	// 3. The single credential is now cooling down. A subsequent connection must receive
-	// a terminal 429 model_cooldown error frame with reset_seconds and Retry-After.
+	// a terminal 429 model_cooldown error frame with reset timing in the error body only.
 	conn2, resp2, errDial2 := websocket.DefaultDialer.Dial(wsURL, nil)
 	if resp2 != nil && resp2.Body != nil {
 		defer func() {
@@ -1092,8 +1092,11 @@ func TestResponsesWebsocketTerminal429WhenAllCredentialsExhaustedOrCooling(t *te
 	if got := int(ojson.GetBytesNoCopy(frame3, "error.reset_seconds").Int()); got <= 0 {
 		t.Fatalf("frame3 error.reset_seconds = %d, want > 0: %s", got, frame3)
 	}
-	if got := ojson.GetBytesNoCopy(frame3, "headers.Retry-After").String(); got == "" {
-		t.Fatalf("frame3 headers.Retry-After is empty: %s", frame3)
+	if ojson.GetBytesNoCopy(frame3, "error.resets_at").Int() <= 0 || ojson.GetBytesNoCopy(frame3, "error.resets_in_seconds").Int() <= 0 {
+		t.Fatalf("frame3 missing Codex reset timing: %s", frame3)
+	}
+	if ojson.GetBytesNoCopy(frame3, "headers.Retry-After").Exists() {
+		t.Fatalf("frame3 should omit Retry-After on exhausted quota: %s", frame3)
 	}
 	if _, extraFrame, errAfter := conn2.ReadMessage(); errAfter == nil {
 		t.Fatalf("expected socket close after terminal 429 model_cooldown frame, got frame: %s", extraFrame)

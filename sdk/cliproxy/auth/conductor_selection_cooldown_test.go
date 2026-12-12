@@ -2010,3 +2010,92 @@ func TestModelCooldownError_ClaudeUnifiedRateLimitHeaders(t *testing.T) {
 		}
 	})
 }
+
+func TestExtractCooldownInfo_PreservesLocalAndHomeResetTimes(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1_775_000_000, 0).UTC()
+	resetAt := now.Add(2*time.Hour + 15*time.Minute)
+	cause := errors.New(`{"error":{"type":"usage_limit_reached","plan_type":"plus","resets_at":1775008100}}`)
+
+	auth := &Auth{
+		ID:       "codex-cooled",
+		Provider: "codex",
+		Status:   StatusActive,
+		ModelStates: map[string]*ModelState{
+			"gpt-5.4": {
+				Status:         StatusActive,
+				Unavailable:    true,
+				NextRetryAfter: resetAt,
+				Quota: QuotaState{
+					Exceeded:      true,
+					NextRecoverAt: resetAt,
+					Reason:        "usage_limit_reached",
+					BackoffLevel:  1,
+				},
+				LastError: &Error{
+					HTTPStatus: http.StatusTooManyRequests,
+					Message:    cause.Error(),
+				},
+			},
+		},
+	}
+
+	manager := NewManager(nil, nil, nil)
+	_, err := manager.availableAuthsForRouteModel([]*Auth{auth}, "codex", "gpt-5.4", now)
+	if err == nil {
+		t.Fatal("expected cooldown error when all credentials are cooling down")
+	}
+	if !IsModelCooldownError(err) {
+		t.Fatalf("IsModelCooldownError(%T) = false, want true", err)
+	}
+
+	info, ok := ExtractCooldownInfo(err)
+	if !ok {
+		t.Fatalf("ExtractCooldownInfo(%T) = false, want true", err)
+	}
+	if info.Model != "gpt-5.4" || info.Provider != "codex" {
+		t.Fatalf("cooldown info model/provider = (%q, %q), want (gpt-5.4, codex)", info.Model, info.Provider)
+	}
+	if !info.ResetAt.Equal(resetAt) {
+		t.Fatalf("cooldown ResetAt = %v, want %v", info.ResetAt, resetAt)
+	}
+	if info.ResetIn != resetAt.Sub(now) {
+		t.Fatalf("cooldown ResetIn = %v, want %v", info.ResetIn, resetAt.Sub(now))
+	}
+	if info.Cause == nil || !strings.Contains(info.Cause.Error(), "usage_limit_reached") {
+		t.Fatalf("cooldown Cause = %v, want usage_limit_reached cause", info.Cause)
+	}
+
+	restored := restoreModelCooldownErrorModel(newModelCooldownErrorAt("", "codex", resetAt.Sub(now), resetAt, cause, false, nil), "gpt-5.4-alias")
+	restoredInfo, ok := ExtractCooldownInfo(restored)
+	if !ok || restoredInfo.Model != "gpt-5.4-alias" || !restoredInfo.ResetAt.Equal(resetAt) || restoredInfo.Cause == nil {
+		t.Fatalf("restoreModelCooldownErrorModel lost metadata: %#v", restoredInfo)
+	}
+
+	homeErr := decodeHomeDispatchError([]byte(`{"error":{"type":"model_cooldown","message":"all cooling","retry_after_ms":90000}}`))
+	if homeErr == nil {
+		t.Fatal("decodeHomeDispatchError(model_cooldown) = nil, want error")
+	}
+	if !IsModelCooldownError(homeErr) {
+		t.Fatalf("IsModelCooldownError(home model_cooldown) = false, want true")
+	}
+	homeInfo, ok := ExtractCooldownInfo(homeErr)
+	if !ok {
+		t.Fatal("ExtractCooldownInfo(home model_cooldown) = false, want true")
+	}
+	if homeInfo.ResetIn != 90*time.Second || homeInfo.ResetAt.IsZero() {
+		t.Fatalf("home cooldown ResetIn=%v ResetAt=%v, want 90s and non-zero ResetAt", homeInfo.ResetIn, homeInfo.ResetAt)
+	}
+
+	busyErr := decodeHomeDispatchError([]byte(`{"error":{"type":"credential_concurrency_exceeded","message":"busy","retry_after_ms":5000}}`))
+	if busyErr == nil {
+		t.Fatal("decodeHomeDispatchError(busy) = nil, want error")
+	}
+	if IsModelCooldownError(busyErr) {
+		t.Fatal("IsModelCooldownError(credential_concurrency_exceeded) = true, want false")
+	}
+	if IsModelCooldownError(&Error{Code: "auth_unavailable", Message: "none"}) || IsModelCooldownError(nil) {
+		t.Fatal("non-cooldown errors must not report IsModelCooldownError")
+	}
+}

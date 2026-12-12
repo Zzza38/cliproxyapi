@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
@@ -337,4 +338,88 @@ func TestMergeWebsocketQuotaHeaders(t *testing.T) {
 	if headers.Get("X-Request-Id") != "req-1" || headers.Get("X-Codex-Active-Limit") != "codex_bengalfox" {
 		t.Fatalf("merged response headers = %#v", headers)
 	}
+}
+
+func TestCodexHeadersIndicateUsageLimitAndParseRateLimitReset(t *testing.T) {
+	now := time.Unix(1_775_000_000, 0).UTC()
+
+	for _, tc := range []struct {
+		name    string
+		headers http.Header
+		want    bool
+	}{
+		{name: "nil", headers: nil, want: false},
+		{name: "limit reached true", headers: http.Header{"X-Codex-Limit-Reached": []string{"true"}}, want: true},
+		{name: "allowed false", headers: http.Header{"X-Codex-Allowed": []string{"false"}}, want: true},
+		{name: "primary 100%", headers: http.Header{"X-Codex-Primary-Used-Percent": []string{"100"}}, want: true},
+		{name: "secondary over 100%", headers: http.Header{"X-Codex-Secondary-Used-Percent": []string{"101.5"}}, want: true},
+		{
+			name: "partial usage stays false",
+			headers: http.Header{
+				"X-Codex-Allowed":              []string{"true"},
+				"X-Codex-Limit-Reached":        []string{"false"},
+				"X-Codex-Primary-Used-Percent": []string{"80"},
+			},
+			want: false,
+		},
+	} {
+		t.Run("indicate/"+tc.name, func(t *testing.T) {
+			if got := CodexHeadersIndicateUsageLimit(tc.headers); got != tc.want {
+				t.Fatalf("CodexHeadersIndicateUsageLimit = %t, want %t", got, tc.want)
+			}
+		})
+	}
+
+	if got := CodexHeaderPlanType(http.Header{"x-codex-plan-type": []string{" plus "}}); got != "plus" {
+		t.Fatalf("CodexHeaderPlanType = %q, want plus", got)
+	}
+
+	t.Run("prefers exhausted primary window over non-exhausted secondary", func(t *testing.T) {
+		headers := http.Header{
+			"X-Codex-Primary-Used-Percent":          []string{"100"},
+			"X-Codex-Primary-Reset-After-Seconds":   []string{"3600"},
+			"X-Codex-Secondary-Used-Percent":        []string{"45"},
+			"X-Codex-Secondary-Reset-After-Seconds": []string{"86400"},
+		}
+		got := ParseCodexRateLimitReset(headers, false, now)
+		if got == nil || *got != time.Hour {
+			t.Fatalf("ParseCodexRateLimitReset = %v, want 1h", got)
+		}
+	})
+
+	t.Run("uses exhausted secondary reset_at when primary not exhausted", func(t *testing.T) {
+		resetAt := now.Add(48 * time.Hour).Unix()
+		headers := http.Header{
+			"X-Codex-Primary-Used-Percent":   []string{"20"},
+			"X-Codex-Primary-Reset-At":       []string{"1775003600"},
+			"X-Codex-Secondary-Used-Percent": []string{"100"},
+			"X-Codex-Secondary-Reset-At":     []string{"1775172800"},
+		}
+		if resetAt != 1775172800 {
+			t.Fatalf("unexpected test timestamp %d", resetAt)
+		}
+		got := ParseCodexRateLimitReset(headers, false, now)
+		if got == nil || *got != 48*time.Hour {
+			t.Fatalf("ParseCodexRateLimitReset = %v, want 48h", got)
+		}
+	})
+
+	t.Run("falls back to Retry-After when usage limit confirmed", func(t *testing.T) {
+		headers := http.Header{"Retry-After": []string{"900"}}
+		got := ParseCodexRateLimitReset(headers, true, now)
+		if got == nil || *got != 15*time.Minute {
+			t.Fatalf("ParseCodexRateLimitReset = %v, want 15m", got)
+		}
+	})
+
+	t.Run("ignores non-exhausted headers when not usage limit", func(t *testing.T) {
+		headers := http.Header{
+			"X-Codex-Primary-Used-Percent":        []string{"40"},
+			"X-Codex-Primary-Reset-After-Seconds": []string{"3600"},
+			"Retry-After":                         []string{"60"},
+		}
+		if got := ParseCodexRateLimitReset(headers, false, now); got != nil {
+			t.Fatalf("ParseCodexRateLimitReset = %v, want nil", *got)
+		}
+	})
 }

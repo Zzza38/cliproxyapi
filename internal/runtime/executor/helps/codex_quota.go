@@ -1,8 +1,11 @@
 package helps
 
 import (
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -354,4 +357,109 @@ func validCodexQuotaEventIdentifier(value string) bool {
 func validCodexQuotaEventText(value string) bool {
 	value = strings.TrimSpace(value)
 	return value != "" && len(value) <= 256 && !strings.ContainsAny(value, "\r\n")
+}
+
+// CodexHeadersIndicateUsageLimit reports whether Codex response headers explicitly
+// signal an exhausted quota window (limit reached, disallowed, or 100% used).
+func CodexHeadersIndicateUsageLimit(headers http.Header) bool {
+	if headers == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(getHeaderCaseInsensitive(headers, "X-Codex-Limit-Reached")), "true") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(getHeaderCaseInsensitive(headers, "X-Codex-Allowed")), "false") {
+		return true
+	}
+	for _, key := range []string{"X-Codex-Primary-Used-Percent", "X-Codex-Secondary-Used-Percent"} {
+		if isCodexWindowExhaustedPercent(getHeaderCaseInsensitive(headers, key)) {
+			return true
+		}
+	}
+	return false
+}
+
+// CodexHeaderPlanType returns the plan type advertised in Codex response headers.
+func CodexHeaderPlanType(headers http.Header) string {
+	if headers == nil {
+		return ""
+	}
+	return strings.TrimSpace(getHeaderCaseInsensitive(headers, "X-Codex-Plan-Type"))
+}
+
+// ParseCodexRateLimitReset extracts a conservative reset duration from Codex
+// response headers (X-Codex-Primary-*, X-Codex-Secondary-*, or Retry-After)
+// when the response represents a usage-limit rejection.
+func ParseCodexRateLimitReset(headers http.Header, isUsageLimit bool, now time.Time) *time.Duration {
+	if headers == nil {
+		return nil
+	}
+	if !isUsageLimit && !CodexHeadersIndicateUsageLimit(headers) {
+		return nil
+	}
+
+	var exhaustedDeadlines []time.Time
+	var fallbackDeadlines []time.Time
+	for _, window := range []string{"Primary", "Secondary"} {
+		prefix := "X-Codex-" + window + "-"
+		deadline, ok := parseCodexWindowResetDeadline(headers, prefix, now)
+		if !ok {
+			continue
+		}
+		if isCodexWindowExhaustedPercent(getHeaderCaseInsensitive(headers, prefix+"Used-Percent")) {
+			exhaustedDeadlines = append(exhaustedDeadlines, deadline)
+		} else {
+			fallbackDeadlines = append(fallbackDeadlines, deadline)
+		}
+	}
+
+	candidates := exhaustedDeadlines
+	if len(candidates) == 0 {
+		candidates = fallbackDeadlines
+	}
+	if len(candidates) == 0 {
+		if rawRetryAfter := getHeaderCaseInsensitive(headers, "Retry-After"); rawRetryAfter != "" {
+			if deadline, ok := parseRetryAfterHeader(rawRetryAfter, now); ok && deadline.After(now) {
+				candidates = append(candidates, deadline)
+			}
+		}
+	}
+
+	var latest time.Time
+	for _, deadline := range candidates {
+		if deadline.After(latest) {
+			latest = deadline
+		}
+	}
+	if latest.IsZero() || !latest.After(now) {
+		return nil
+	}
+	duration := latest.Sub(now)
+	return &duration
+}
+
+func parseCodexWindowResetDeadline(headers http.Header, prefix string, now time.Time) (time.Time, bool) {
+	if rawResetAt := getHeaderCaseInsensitive(headers, prefix+"Reset-At"); rawResetAt != "" {
+		if t, ok := parseUnixOrTimestamp(rawResetAt); ok && t.After(now) {
+			return t, true
+		}
+	}
+	if rawResetAfter := strings.TrimSpace(getHeaderCaseInsensitive(headers, prefix+"Reset-After-Seconds")); rawResetAfter != "" {
+		if sec, errParse := strconv.ParseFloat(rawResetAfter, 64); errParse == nil && !math.IsNaN(sec) && !math.IsInf(sec, 0) && sec > 0 {
+			return now.Add(time.Duration(sec * float64(time.Second))), true
+		}
+	}
+	return time.Time{}, false
+}
+
+func isCodexWindowExhaustedPercent(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	pct, errParse := strconv.ParseFloat(raw, 64)
+	if errParse != nil || math.IsNaN(pct) || math.IsInf(pct, 0) {
+		return false
+	}
+	return pct >= 100
 }

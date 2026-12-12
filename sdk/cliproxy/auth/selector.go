@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"maps"
@@ -110,6 +111,64 @@ type modelCooldownError struct {
 	cause          error
 	claudeCooldown bool
 	claudeSignals  map[string]string
+	resetAt        time.Time
+}
+
+// CooldownInfo describes an active all-credentials cooldown error.
+type CooldownInfo struct {
+	Model    string
+	Provider string
+	ResetAt  time.Time
+	ResetIn  time.Duration
+	Cause    error
+}
+
+// IsModelCooldownError reports whether err or any error in its chain represents
+// an all-credentials model cooldown failure.
+func IsModelCooldownError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type modelCooldownMarker interface {
+		IsModelCooldown() bool
+	}
+	var marker modelCooldownMarker
+	return errors.As(err, &marker) && marker != nil && marker.IsModelCooldown()
+}
+
+// ExtractCooldownInfo returns structured reset metadata when err represents an
+// all-credentials model cooldown failure (local or Home-dispatched).
+func ExtractCooldownInfo(err error) (CooldownInfo, bool) {
+	if err == nil {
+		return CooldownInfo{}, false
+	}
+	var cooldown *modelCooldownError
+	if errors.As(err, &cooldown) && cooldown != nil {
+		resetAt := cooldown.resetAt
+		if resetAt.IsZero() && cooldown.resetIn > 0 {
+			resetAt = time.Now().Add(cooldown.resetIn)
+		}
+		return CooldownInfo{
+			Model:    cooldown.model,
+			Provider: cooldown.provider,
+			ResetAt:  resetAt,
+			ResetIn:  cooldown.resetIn,
+			Cause:    cooldown.cause,
+		}, true
+	}
+	var homeCooldown *homeDispatchRetryAfterError
+	if errors.As(err, &homeCooldown) && homeCooldown != nil && homeCooldown.IsModelCooldown() {
+		resetAt := homeCooldown.resetAt
+		if resetAt.IsZero() && homeCooldown.retryAfter > 0 {
+			resetAt = time.Now().Add(homeCooldown.retryAfter)
+		}
+		return CooldownInfo{
+			ResetAt: resetAt,
+			ResetIn: homeCooldown.retryAfter,
+			Cause:   homeCooldown.cause,
+		}, true
+	}
+	return CooldownInfo{}, false
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -126,8 +185,14 @@ func newModelCooldownErrorWithCause(model, provider string, resetIn time.Duratio
 }
 
 func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Duration, cause error, claudeCooldown bool, claudeSignals map[string]string) *modelCooldownError {
+	return newModelCooldownErrorAt(model, provider, resetIn, time.Time{}, cause, claudeCooldown, claudeSignals)
+}
+func newModelCooldownErrorAt(model, provider string, resetIn time.Duration, resetAt time.Time, cause error, claudeCooldown bool, claudeSignals map[string]string) *modelCooldownError {
 	if resetIn < 0 {
 		resetIn = 0
+	}
+	if resetAt.IsZero() && resetIn > 0 {
+		resetAt = time.Now().Add(resetIn)
 	}
 	return &modelCooldownError{
 		model:          model,
@@ -136,6 +201,7 @@ func newModelCooldownErrorForCandidates(model, provider string, resetIn time.Dur
 		cause:          cause,
 		claudeCooldown: claudeCooldown,
 		claudeSignals:  maps.Clone(claudeSignals),
+		resetAt:        resetAt,
 	}
 }
 
@@ -996,7 +1062,7 @@ func getAvailableAuthsWithPriorityModeForRequest(ctx context.Context, auths []*A
 			claudeCooldown, claudeSignals := claudeCooldownMetadataForAuths(ctx, auths, func(*Auth) string {
 				return model
 			}, now, clientHeaders...)
-			return nil, newModelCooldownErrorForCandidates(model, providerForError, resetIn, nil, claudeCooldown, claudeSignals)
+			return nil, newModelCooldownErrorAt(model, providerForError, resetIn, earliest, nil, claudeCooldown, claudeSignals)
 		}
 		return nil, newAuthUnavailableError(earliest, now)
 	}

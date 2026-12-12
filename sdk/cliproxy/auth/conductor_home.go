@@ -132,6 +132,7 @@ type homeErrorDetail struct {
 type homeDispatchRetryAfterError struct {
 	cause           *Error
 	retryAfter      time.Duration
+	resetAt         time.Time
 	requestRetry    int
 	hasRequestRetry bool
 }
@@ -264,6 +265,10 @@ func (e *homeDispatchRetryAfterError) RequestRetryLimit() (int, bool) {
 		return 0, false
 	}
 	return e.requestRetry, true
+}
+
+func (e *homeDispatchRetryAfterError) IsModelCooldown() bool {
+	return e != nil && e.cause != nil && strings.EqualFold(strings.TrimSpace(e.cause.Code), "model_cooldown")
 }
 
 const (

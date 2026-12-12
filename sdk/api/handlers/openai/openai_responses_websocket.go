@@ -481,6 +481,8 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	var disconnectWg sync.WaitGroup
 	var recordedDisconnectErr atomic.Pointer[interfaces.ErrorMessage]
 	var codexDuplexStream atomic.Bool
+	var turnBootstrapInFlight atomic.Bool
+	var pinnedAuthReplayGuard atomic.Bool
 
 	if h != nil && h.AuthManager != nil {
 		type upstreamDisconnectSubscriber interface {
@@ -505,6 +507,13 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 								// Only the selected credential's duplex stream owns closure:
 								// drain its acknowledgements and pending events in order.
 								// OAuth-only steering still leaves API keys in normal mode.
+								return
+							}
+							if turnBootstrapInFlight.Load() ||
+								(pinnedAuthReplayGuard.Load() && shouldReplayResponsesWebsocketPinnedAuthFailure(handlers.ExecutionErrorMessage(disconnectErr))) {
+								// Let the active conductor failover or pinned-auth replay
+								// finish deciding whether another credential can serve the
+								// turn before tearing down the downstream socket.
 								return
 							}
 							if writer.closeForUpstreamDisconnect(disconnectErr, wsTimelineLog) && disconnectErr != nil {
@@ -998,7 +1007,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if executionAuthID != "" && !isPluginExecutorRoute {
 			cliCtx = handlers.WithPinnedAuthID(cliCtx, executionAuthID)
 		}
+		turnBootstrapInFlight.Store(true)
 		dataChan, quotaHeaders, errChan := h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), modelName, requestJSON, "")
+		turnBootstrapInFlight.Store(false)
 		poolQuota := !isPluginExecutorRoute && h.AuthManager != nil && !h.AuthManager.HomeEnabled()
 		if poolQuota && isCodexResponsesClientRequest(c) {
 			if quotaEvent := pooledCodexQuotaEvent(quotaHeaders); len(quotaEvent) > 0 {
@@ -1048,6 +1059,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			return true
 		}
 
+		pinnedAuthReplayGuard.Store(nativeWebsocketPassthrough && requestRequiresCurrentUpstreamWebsocket)
 		completedOutput, completedResponseID, completedPendingToolCallIDs, forwardErrMsg, errForward := h.forwardResponsesWebsocket(
 			c,
 			writer,
@@ -1058,6 +1070,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			passthroughSessionID,
 			responsesWebsocketForwardOptions{
 				poolQuota:                poolQuota,
+				modelName:                modelName,
 				preserveCompletionOutput: preserveNativeOutput.Load,
 				duplexStream: func() bool {
 					return codexDuplexStream.Load() && !cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx)
@@ -1070,6 +1083,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				},
 			},
 		)
+		pinnedAuthReplayGuard.Store(false)
 		if errForward != nil {
 			wsTerminateErr = errForward
 			switch {

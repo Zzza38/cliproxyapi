@@ -430,6 +430,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 					}
 					sess.clearActive(conn, readCh)
 					unlockStreamSession()
+					if !timeoutReached && isEphemeralSession {
+						closeCodexWebsocketSession(sess, "upstream_error")
+					}
 				} else {
 					logCodexWebsocketDisconnected(executionSessionID, authID, wsURL, "upstream_error", wsErr)
 					_ = closer.Close()

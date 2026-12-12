@@ -44,9 +44,18 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 		return nil, false
 	}
 
+	now := time.Now()
 	out := buildCodexWebsocketErrorPayload(payload, status)
 	headers := parseCodexWebsocketErrorHeaders(payload)
-	isUsageLimit := isCodexUsageLimitError(out)
+	headersUsageLimit := status == http.StatusTooManyRequests && helps.CodexHeadersIndicateUsageLimit(headers)
+	isUsageLimit := isCodexUsageLimitError(out) || headersUsageLimit
+	retryAfter := parseCodexRetryAfter(status, out, now)
+	if retryAfter == nil && !isCodexWebsocketConnectionLimitError(payload) && status == http.StatusTooManyRequests {
+		retryAfter = helps.ParseCodexRateLimitReset(headers, isUsageLimit, now)
+	}
+	if status == http.StatusTooManyRequests && isUsageLimit && headers != nil {
+		out = enrichCodexUsageLimitBodyFromHeaders(out, headers, retryAfter, now)
+	}
 	transientCapacity := !isUsageLimit && isCodexTransientCapacityError(out)
 	statusError := statusErr{
 		code:               status,
@@ -54,9 +63,7 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 		credentialScoped:   isUsageLimit && !modelLevelCooling,
 		transientRateLimit: transientCapacity && status == http.StatusTooManyRequests,
 	}
-	// Hint precedence: the quota body reset wins, then the connection-limit
-	// immediate-retry contract, then the generic Retry-After header.
-	if retryAfter := parseCodexRetryAfter(status, out, time.Now()); retryAfter != nil {
+	if retryAfter != nil {
 		statusError.retryAfter = retryAfter
 	} else if isCodexWebsocketConnectionLimitError(payload) {
 		retryAfter := time.Duration(0)

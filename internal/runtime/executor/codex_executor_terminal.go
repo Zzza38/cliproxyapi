@@ -2,6 +2,8 @@ package executor
 
 import (
 	"bytes"
+	"encoding/json"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -322,7 +324,7 @@ func codexTerminalErrorIsContextLength(body []byte) bool {
 }
 
 func newCodexStatusErr(statusCode int, body []byte) statusErr {
-	return newCodexStatusErrWithCooling(statusCode, body, false)
+	return newCodexStatusErrWithHeadersAndCooling(statusCode, nil, body, false)
 }
 
 func newCodexStatusErrWithHeaders(statusCode int, headers http.Header, body []byte) statusErr {
@@ -334,25 +336,27 @@ func newCodexStatusErrWithCooling(statusCode int, body []byte, modelLevelCooling
 }
 
 func newCodexStatusErrWithHeadersAndCooling(statusCode int, headers http.Header, body []byte, modelLevelCooling bool) statusErr {
+	now := time.Now()
 	errCode := statusCode
-	isUsageLimit := isCodexUsageLimitError(body)
+	headersUsageLimit := statusCode == http.StatusTooManyRequests && helps.CodexHeadersIndicateUsageLimit(headers)
+	isUsageLimit := isCodexUsageLimitError(body) || headersUsageLimit
 	credentialScoped := isUsageLimit && !modelLevelCooling
 	transientCapacity := !isUsageLimit && isCodexTransientCapacityError(body)
 	if transientCapacity || isUsageLimit {
 		errCode = http.StatusTooManyRequests
 	}
 	body = classifyCodexStatusError(errCode, body)
-	err := statusErr{code: errCode, msg: string(body), credentialScoped: credentialScoped, transientRateLimit: transientCapacity && errCode == http.StatusTooManyRequests}
-	// A usage_limit_reached body reset describes quota recovery and wins over
-	// the generic Retry-After header. Every other 429 honours the upstream
-	// header so per-turn admission limits cool until their real deadline.
-	if retryAfter := parseCodexRetryAfter(errCode, body, time.Now()); retryAfter != nil {
-		err.retryAfter = retryAfter
-	} else if errCode == http.StatusTooManyRequests {
-		if retryAfter := parseRetryAfterHeader(headers, time.Now()); retryAfter != nil {
-			err.retryAfter = retryAfter
+	retryAfter := parseCodexRetryAfter(errCode, body, now)
+	if retryAfter == nil && errCode == http.StatusTooManyRequests {
+		retryAfter = helps.ParseCodexRateLimitReset(headers, isUsageLimit, now)
+		if retryAfter == nil {
+			retryAfter = parseRetryAfterHeader(headers, now)
 		}
 	}
+	if errCode == http.StatusTooManyRequests && isUsageLimit && headers != nil {
+		body = enrichCodexUsageLimitBodyFromHeaders(body, headers, retryAfter, now)
+	}
+	err := statusErr{code: errCode, msg: string(body), retryAfter: retryAfter, credentialScoped: credentialScoped, transientRateLimit: transientCapacity && errCode == http.StatusTooManyRequests}
 	return err
 }
 
@@ -513,9 +517,9 @@ func isCodexModelCapacityError(errorBody []byte) bool {
 }
 
 // isCodexUsageLimitError reports whether the error body represents a Codex
-// quota/plan-limit exhaustion (error.type == "usage_limit_reached"). This is the
-// signal Codex emits when a credential's usage quota is depleted, and it carries
-// reset timing (resets_at/resets_in_seconds) parsed by parseCodexRetryAfter.
+// quota/plan-limit exhaustion (usage_limit_reached or usage_not_included). This
+// is the signal Codex emits when a credential's usage quota is depleted, and it
+// carries reset timing (resets_at/resets_in_seconds) parsed by parseCodexRetryAfter.
 // Transient per-minute rate limits (rate_limit_error/rate_limit_exceeded) are
 // intentionally excluded, as they should be retried rather than cooled down.
 func isCodexUsageLimitError(errorBody []byte) bool {
@@ -524,23 +528,42 @@ func isCodexUsageLimitError(errorBody []byte) bool {
 	}
 	candidates := []string{
 		ojson.GetBytesNoCopy(errorBody, "error.type").String(),
+		ojson.GetBytesNoCopy(errorBody, "error.code").String(),
 		ojson.GetBytesNoCopy(errorBody, "type").String(),
+		ojson.GetBytesNoCopy(errorBody, "code").String(),
+		ojson.GetBytesNoCopy(errorBody, "detail.type").String(),
+		ojson.GetBytesNoCopy(errorBody, "detail.code").String(),
 		ojson.GetBytesNoCopy(errorBody, "body.error.type").String(),
+		ojson.GetBytesNoCopy(errorBody, "body.error.code").String(),
 	}
 	for _, candidate := range candidates {
-		if strings.EqualFold(strings.TrimSpace(candidate), "usage_limit_reached") {
+		if isCodexUsageLimitType(candidate) {
 			return true
 		}
 	}
 	return false
 }
 
+func isCodexUsageLimitType(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "usage_limit_reached", "usage_not_included":
+		return true
+	default:
+		return false
+	}
+}
+
 func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time.Duration {
 	if statusCode != http.StatusTooManyRequests || len(errorBody) == 0 {
 		return nil
 	}
-	for _, quota := range []ojson.Result{ojson.GetBytesNoCopy(errorBody, "error"), util.ParseGJSONBytesNoCopy(errorBody), ojson.GetBytesNoCopy(errorBody, "body.error")} {
-		if !strings.EqualFold(strings.TrimSpace(quota.Get("type").String()), "usage_limit_reached") {
+	for _, quota := range []ojson.Result{
+		ojson.GetBytesNoCopy(errorBody, "error"),
+		ojson.GetBytesNoCopy(errorBody, "body.error"),
+		ojson.GetBytesNoCopy(errorBody, "detail"),
+		util.ParseGJSONBytesNoCopy(errorBody),
+	} {
+		if !isCodexUsageLimitType(quota.Get("type").String()) && !isCodexUsageLimitType(quota.Get("code").String()) {
 			continue
 		}
 		if resetsAt := quota.Get("resets_at").Int(); resetsAt > 0 {
@@ -556,6 +579,74 @@ func parseCodexRetryAfter(statusCode int, errorBody []byte, now time.Time) *time
 		}
 	}
 	return nil
+}
+
+// enrichCodexUsageLimitBodyFromHeaders fills missing Codex usage-limit metadata
+// (type, resets_at, resets_in_seconds, plan_type) on 429 quota rejections when
+// upstream conveyed the exhaustion or reset timing via X-Codex-* headers.
+func enrichCodexUsageLimitBodyFromHeaders(body []byte, headers http.Header, retryAfter *time.Duration, now time.Time) []byte {
+	if headers == nil {
+		return body
+	}
+	trimmed := bytes.TrimSpace(body)
+	out := body
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		msg := strings.TrimSpace(string(trimmed))
+		if msg == "" {
+			msg = "The usage limit has been reached"
+		}
+		out = []byte(`{"error":{}}`)
+		out, _ = ojson.SetBytes(out, "error.message", msg)
+	} else if !ojson.GetBytesNoCopy(trimmed, "error").IsObject() {
+		if bodyErr := ojson.GetBytesNoCopy(trimmed, "body.error"); bodyErr.IsObject() {
+			out = []byte(`{}`)
+			out, _ = ojson.SetRawBytes(out, "error", []byte(bodyErr.Raw))
+		} else if detail := ojson.GetBytesNoCopy(trimmed, "detail"); detail.IsObject() && (isCodexUsageLimitType(detail.Get("type").String()) || isCodexUsageLimitType(detail.Get("code").String())) {
+			out = []byte(`{}`)
+			out, _ = ojson.SetRawBytes(out, "error", []byte(detail.Raw))
+		} else if isCodexUsageLimitType(ojson.GetBytesNoCopy(trimmed, "type").String()) || isCodexUsageLimitType(ojson.GetBytesNoCopy(trimmed, "code").String()) {
+			out = []byte(`{}`)
+			out, _ = ojson.SetRawBytes(out, "error", trimmed)
+		} else {
+			msg := strings.TrimSpace(ojson.GetBytesNoCopy(trimmed, "message").String())
+			if msg == "" {
+				msg = strings.TrimSpace(ojson.GetBytesNoCopy(trimmed, "detail.message").String())
+			}
+			if msg == "" {
+				msg = "The usage limit has been reached"
+			}
+			out = []byte(`{"error":{}}`)
+			out, _ = ojson.SetBytes(out, "error.message", msg)
+		}
+	}
+
+	errType := strings.TrimSpace(ojson.GetBytesNoCopy(out, "error.type").String())
+	errCode := strings.TrimSpace(ojson.GetBytesNoCopy(out, "error.code").String())
+	if !isCodexUsageLimitType(errType) {
+		if isCodexUsageLimitType(errCode) {
+			out, _ = ojson.SetBytes(out, "error.type", strings.ToLower(errCode))
+		} else {
+			out, _ = ojson.SetBytes(out, "error.type", "usage_limit_reached")
+		}
+	}
+	if strings.TrimSpace(ojson.GetBytesNoCopy(out, "error.message").String()) == "" || strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(out, "error.message").String()), http.StatusText(http.StatusTooManyRequests)) {
+		out, _ = ojson.SetBytes(out, "error.message", "The usage limit has been reached")
+	}
+	if planType := helps.CodexHeaderPlanType(headers); planType != "" && strings.TrimSpace(ojson.GetBytesNoCopy(out, "error.plan_type").String()) == "" {
+		out, _ = ojson.SetBytes(out, "error.plan_type", planType)
+	}
+	if retryAfter != nil && *retryAfter > 0 {
+		if ojson.GetBytesNoCopy(out, "error.resets_at").Int() <= 0 {
+			out, _ = ojson.SetBytes(out, "error.resets_at", now.Add(*retryAfter).Unix())
+		}
+		if ojson.GetBytesNoCopy(out, "error.resets_in_seconds").Int() <= 0 {
+			seconds := int64(math.Ceil(retryAfter.Seconds()))
+			if seconds > 0 {
+				out, _ = ojson.SetBytes(out, "error.resets_in_seconds", seconds)
+			}
+		}
+	}
+	return out
 }
 
 // codexBootstrapNowMu protects codexBootstrapNow across concurrent tests and goroutines.
@@ -638,6 +729,24 @@ func isCodexBootstrapBufferableEvent(eventType string, payload []byte) bool {
 		return isCodexEmptyPart(payload)
 	case "response.reasoning_summary_part.added":
 		return isCodexEmptyPart(payload)
+	default:
+		return false
+	}
+}
+
+func isCodexRetryableStreamServerError(err statusErr, body []byte) bool {
+	return err.StatusCode() == http.StatusBadGateway &&
+		(ojson.GetBytesNoCopy(body, "error.code").String() == "server_error" || ojson.GetBytesNoCopy(body, "error.type").String() == "server_error") &&
+		isCodexOverloadBootstrapFailure(body)
+}
+
+func isCodexStreamThinkingEvent(eventType string, payload []byte) bool {
+	switch eventType {
+	case "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
+		"response.reasoning_summary_part.done", "response.reasoning_text.delta", "response.reasoning_text.done":
+		return true
+	case "response.output_item.done":
+		return ojson.GetBytesNoCopy(payload, "item.type").String() == "reasoning"
 	default:
 		return false
 	}

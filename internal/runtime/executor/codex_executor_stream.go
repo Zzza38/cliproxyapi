@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -19,8 +20,39 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+var errCodexRetryStreamServerError = errors.New("retry Codex stream after upstream server error")
+
+type codexStreamRetryExhaustedError struct{ error }
+
+func (e codexStreamRetryExhaustedError) Unwrap() error          { return e.error }
+func (codexStreamRetryExhaustedError) IsRequestScoped() bool    { return true }
+func (codexStreamRetryExhaustedError) IsCredentialScoped() bool { return false }
+
+func (e codexStreamRetryExhaustedError) StatusCode() int {
+	var status interface{ StatusCode() int }
+	if errors.As(e.error, &status) {
+		return status.StatusCode()
+	}
+	return http.StatusBadGateway
+}
+
+func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	result, err := e.executeStreamAttempt(ctx, auth, req, opts, false)
+	if err != errCodexRetryStreamServerError {
+		return result, err
+	}
+	if errContext := ctx.Err(); errContext != nil {
+		return nil, errContext
+	}
+	result, err = e.executeStreamAttempt(ctx, auth, req, opts, true)
+	if err != nil && ctx.Err() == nil {
+		return nil, codexStreamRetryExhaustedError{err}
+	}
+	return result, err
+}
+
+func (e *CodexExecutor) executeStreamAttempt(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, retried bool) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusBadRequest, msg: "streaming not supported for /responses/compact"}
@@ -52,7 +84,11 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	}
 
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
-	defer reporter.TrackFailure(ctx, &err)
+	defer func() {
+		if err != errCodexRetryStreamServerError {
+			reporter.TrackFailure(ctx, &err)
+		}
+	}()
 
 	from := opts.SourceFormat
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
@@ -164,6 +200,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
 	buffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
+	// Hold Claude thinking blocks until output or tool activity commits the stream.
+	// This allows an upstream server error during thinking to retry without replaying sent frames.
+	retryClaudeStream := buffering && from == sdktranslator.FormatClaude && responseFormat == sdktranslator.FormatClaude
 	var bootstrapTimeout time.Duration
 	var bootstrapStart time.Time
 	if buffering {
@@ -275,6 +314,18 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				eventType := ojson.GetBytesNoCopy(data, "type").String()
 				if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(data, e.modelLevelCooling()); ok {
 					closeBootstrapBody()
+					if retryClaudeStream && isCodexRetryableStreamServerError(streamErr, terminalBody) {
+						if errContext := ctx.Err(); errContext != nil {
+							return nil, errContext
+						}
+						if retried {
+							helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+							return nil, streamErr
+						}
+						if bootstrapTimeout <= 0 || nowCodexBootstrap().Sub(bootstrapStart) < bootstrapTimeout {
+							return nil, errCodexRetryStreamServerError
+						}
+					}
 					if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, streamErr.StatusCode(), terminalBody); errClearReplay != nil {
 						helps.RecordAPIResponseError(ctx, e.cfg, errClearReplay)
 						reporter.PublishFailure(ctx, errClearReplay)
@@ -314,7 +365,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					bootstrapTerminalErr = streamErr
 					break
 				}
-				if isCodexBootstrapBufferableEvent(eventType, data) {
+				if isCodexBootstrapBufferableEvent(eventType, data) || retryClaudeStream && isCodexStreamThinkingEvent(eventType, data) {
 					isHandshake = true
 				}
 				switch eventType {

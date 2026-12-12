@@ -337,6 +337,106 @@ func TestNewCodexStatusErrPreservesUnclassifiedErrors(t *testing.T) {
 	}
 }
 
+func TestCodexUsageLimitHeaderEnrichmentAndAlternateLayouts(t *testing.T) {
+	t.Run("http 429 with exhausted headers enriches missing reset metadata", func(t *testing.T) {
+		headers := http.Header{
+			"X-Codex-Primary-Used-Percent":        []string{"100"},
+			"X-Codex-Primary-Reset-After-Seconds": []string{"7200"},
+			"X-Codex-Plan-Type":                   []string{"plus"},
+		}
+		err := newCodexStatusErrWithHeadersAndCooling(
+			http.StatusTooManyRequests,
+			headers,
+			[]byte(`{"error":{"type":"rate_limit_error","message":"Too many requests"}}`),
+			false,
+		)
+		if err.StatusCode() != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429", err.StatusCode())
+		}
+		if !err.IsCredentialScoped() {
+			t.Fatal("expected credential-scoped error for header-indicated usage limit")
+		}
+		if err.RetryAfter() == nil || *err.RetryAfter() < 7198*time.Second || *err.RetryAfter() > 7202*time.Second {
+			t.Fatalf("retryAfter = %v, want ~2h", err.RetryAfter())
+		}
+		var payload struct {
+			Error struct {
+				Type            string `json:"type"`
+				PlanType        string `json:"plan_type"`
+				ResetsAt        int64  `json:"resets_at"`
+				ResetsInSeconds int64  `json:"resets_in_seconds"`
+			} `json:"error"`
+		}
+		if errUnmarshal := json.Unmarshal([]byte(err.Error()), &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal enriched body: %v (body=%s)", errUnmarshal, err.Error())
+		}
+		if payload.Error.Type != "usage_limit_reached" {
+			t.Fatalf("error.type = %q, want usage_limit_reached", payload.Error.Type)
+		}
+		if payload.Error.PlanType != "plus" {
+			t.Fatalf("error.plan_type = %q, want plus", payload.Error.PlanType)
+		}
+		if payload.Error.ResetsAt <= 0 || payload.Error.ResetsInSeconds != 7200 {
+			t.Fatalf("unexpected reset fields: %+v", payload.Error)
+		}
+	})
+
+	t.Run("websocket 429 error frame with only X-Codex quota headers enriches body and cooldown", func(t *testing.T) {
+		frame := []byte(`{
+			"type":"error",
+			"status_code":429,
+			"headers":{
+				"X-Codex-Primary-Used-Percent":"100",
+				"X-Codex-Primary-Reset-After-Seconds":"437380",
+				"X-Codex-Plan-Type":"pro"
+			}
+		}`)
+		wsErr, ok := parseCodexWebsocketErrorWithCooling(frame, false)
+		if !ok || wsErr == nil {
+			t.Fatalf("parseCodexWebsocketErrorWithCooling = (%v, %t), want error", wsErr, ok)
+		}
+		var scoped interface{ IsCredentialScoped() bool }
+		if !errors.As(wsErr, &scoped) || !scoped.IsCredentialScoped() {
+			t.Fatalf("expected credential-scoped websocket quota error, got %T", wsErr)
+		}
+		var retry interface{ RetryAfter() *time.Duration }
+		if !errors.As(wsErr, &retry) || retry.RetryAfter() == nil || *retry.RetryAfter() != 437380*time.Second {
+			t.Fatalf("retryAfter = %v, want 437380s", retry.RetryAfter())
+		}
+		var payload struct {
+			Error struct {
+				Type            string `json:"type"`
+				PlanType        string `json:"plan_type"`
+				ResetsAt        int64  `json:"resets_at"`
+				ResetsInSeconds int64  `json:"resets_in_seconds"`
+			} `json:"error"`
+		}
+		if errUnmarshal := json.Unmarshal([]byte(wsErr.Error()), &payload); errUnmarshal != nil {
+			t.Fatalf("unmarshal websocket error: %v (body=%s)", errUnmarshal, wsErr.Error())
+		}
+		if payload.Error.Type != "usage_limit_reached" || payload.Error.PlanType != "pro" || payload.Error.ResetsInSeconds != 437380 || payload.Error.ResetsAt <= 0 {
+			t.Fatalf("unexpected enriched websocket error: %+v", payload.Error)
+		}
+	})
+
+	t.Run("usage_not_included and detail layouts are recognized", func(t *testing.T) {
+		now := time.Unix(1_775_000_000, 0)
+		for _, body := range []string{
+			`{"error":{"type":"usage_not_included","resets_in_seconds":1800}}`,
+			`{"error":{"code":"usage_limit_reached","resets_in_seconds":1800}}`,
+			`{"detail":{"type":"usage_limit_reached","resets_in_seconds":1800}}`,
+		} {
+			if !isCodexUsageLimitError([]byte(body)) {
+				t.Fatalf("isCodexUsageLimitError(%s) = false, want true", body)
+			}
+			got := parseCodexRetryAfter(http.StatusTooManyRequests, []byte(body), now)
+			if got == nil || *got != 30*time.Minute {
+				t.Fatalf("parseCodexRetryAfter(%s) = %v, want 30m", body, got)
+			}
+		}
+	})
+}
+
 func assertCodexErrorCode(t *testing.T, raw string, wantType string, wantCode string) {
 	t.Helper()
 

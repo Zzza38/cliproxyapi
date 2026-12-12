@@ -1352,6 +1352,21 @@ func TestCodexWebsocketsExecutor_BootstrapOverload_DoesNotNotifyDownstreamDiscon
 	}
 }
 
+func TestCodexWebsocketsExecutor_BootstrapUsageLimitError_DoesNotNotifyDownstreamDisconnect(t *testing.T) {
+	const quotaFrame = `{"type":"error","status":429,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}`
+	notified, err := executeWebsocketStreamInSession(t, quotaFrame)
+
+	if err == nil {
+		t.Fatal("expected usage limit error to fail the attempt")
+	}
+	if got := statusCodeFromTestError(t, err); got != http.StatusTooManyRequests {
+		t.Fatalf("status code = %d, want %d", got, http.StatusTooManyRequests)
+	}
+	if notified {
+		t.Fatal("bootstrap usage limit error must not prematurely signal a downstream disconnect before conductor failover or error formatting finishes")
+	}
+}
+
 // A non-overload terminal failure is delivered in-stream and genuinely ends the session, so it
 // must keep signalling the disconnect exactly as it did before buffering existed.
 func TestCodexWebsocketsExecutor_BootstrapNonOverload_StillNotifiesDownstreamDisconnect(t *testing.T) {

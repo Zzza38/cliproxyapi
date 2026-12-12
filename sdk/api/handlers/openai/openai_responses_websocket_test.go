@@ -2790,7 +2790,21 @@ func TestResponsesUpstreamErrorBodyDrivesExposure(t *testing.T) {
 			body:   `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too long"}}`,
 			want:   true,
 		},
-		// Credential and transport failures stay silent: the client just
+		// Exhausted Codex quota and model-cooldown failures must be exposed so
+		// clients display the reset time instead of looping on silent reconnects.
+		{
+			name:   "codex usage limit reached at 429",
+			status: http.StatusTooManyRequests,
+			body:   `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":3600}}`,
+			want:   true,
+		},
+		{
+			name:   "codex usage not included at 429",
+			status: http.StatusTooManyRequests,
+			body:   `{"error":{"type":"usage_not_included","message":"Usage not included"}}`,
+			want:   true,
+		},
+		// Transient credential, rate-limit and transport failures stay silent: the client just
 		// reconnects, and a fresh socket already implies a full context resend.
 		// Terminal 429 / quota / model-cooldown errors are exposed once failover ends.
 		{name: "unauthorized", status: http.StatusUnauthorized, body: "invalid token"},
@@ -2808,6 +2822,11 @@ func TestResponsesUpstreamErrorBodyDrivesExposure(t *testing.T) {
 			status: http.StatusInternalServerError,
 			body:   `{"error":{"code":"model_cooldown","message":"All credentials for model gpt-5 are cooling down","reset_seconds":60}}`,
 			want:   true,
+		},
+		{
+			name:   "transient rate limit at 429",
+			status: http.StatusTooManyRequests,
+			body:   `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit exceeded"}}`,
 		},
 		{name: "request timeout", status: http.StatusRequestTimeout, body: "timeout"},
 		{name: "bad gateway", status: http.StatusBadGateway, body: "bad gateway"},
@@ -3178,6 +3197,15 @@ func TestResponsesWebsocketHidesNonClientUpstreamDisconnectErrors(t *testing.T) 
 		{
 			name: "upstream read timeout",
 			err:  errors.New("read tcp 198.18.0.1:53030->145.223.58.12:6281: i/o timeout"),
+		},
+		{
+			// Transient per-minute rate limits still stay silent so the client
+			// reconnects and retries on a fresh socket.
+			name: "transient rate limit",
+			err: websocketPinnedFailoverStatusError{
+				status: http.StatusTooManyRequests,
+				msg:    `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"Rate limit reached"}}`,
+			},
 		},
 		{
 			name: "credential rejected",
