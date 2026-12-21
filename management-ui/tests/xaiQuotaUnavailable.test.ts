@@ -1,10 +1,11 @@
 /**
- * xAI quota body: unknown usage must not masquerade as a zero.
+ * xAI quota body: omitted weekly usage is a proto3 zero, malformed usage is unknown.
  *
- * When the weekly endpoint omits creditUsagePercent the summary keeps
- * usagePercent null; the body should say the usage is unavailable and hide
- * the meter rather than render a fabricated "Used 0%". The legacy
- * zero-limit/zero-used monthly row is hidden only while weekly data exists.
+ * xAI serializes billing as proto3 JSON, so a weekly period with no
+ * creditUsagePercent means 0% used (grok.com's own usage view reads it the
+ * same way). A present but malformed percentage still reports usage as
+ * unavailable. The legacy zero-limit/zero-used monthly row is hidden only
+ * while weekly data exists.
  */
 
 import { beforeAll, describe, expect, test } from 'bun:test';
@@ -90,16 +91,16 @@ describe('resolveXaiSubscriptionPlan', () => {
 });
 
 describe('XaiQuotaBody unavailable weekly usage', () => {
-  test('reports unavailable instead of a fabricated zero when usagePercent is missing', () => {
+  test('reads an omitted weekly creditUsagePercent as the proto3 zero', () => {
     const quota = quotaFor(weeklyConfig(), monthlyConfig());
-    expect(quota.billing?.usagePercent).toBeNull();
+    expect(quota.billing?.usagePercent).toBe(0);
 
     const markup = render(quota);
 
-    expect(markup).toContain('Usage unavailable from xAI');
+    expect(markup).toContain('class="quotaPercent">100%</span>');
+    expect(markup).not.toContain('Usage unavailable from xAI');
     expect(markup).toContain(formatQuotaResetTime(WEEKLY_PERIOD_END));
     expect(markup).not.toContain('Used --');
-    expect(markup).not.toContain('Used 0%');
     // Zero-budget zero-used monthly row is hidden while weekly data exists.
     expect(markup).not.toContain('Monthly credits');
     expect(markup).not.toContain('$0.00 / $0.00');
@@ -146,12 +147,12 @@ describe('XaiQuotaBody unavailable weekly usage', () => {
     );
 
     expect(quota.billing?.periodType).toBe('weekly');
-    expect(quota.billing?.usagePercent).toBeNull();
+    expect(quota.billing?.usagePercent).toBe(0);
     expect(quota.billing?.usedPercent).toBe((used / 15000) * 100);
 
     const markup = render(quota);
     expect(markup).toContain('Monthly credits');
-    expect(markup).toContain('Usage unavailable from xAI');
+    expect(markup).toContain('class="quotaPercent">100%</span>');
     expect(markup).toContain(formatQuotaResetTime(WEEKLY_PERIOD_END));
   });
 
@@ -233,6 +234,16 @@ describe('XaiQuotaBody unavailable weekly usage', () => {
     expect(markup.match(/class="quotaRow"/g)).toHaveLength(1);
     expect(markup).not.toContain('width:86%');
     expect(markup).not.toContain('width:98%');
+  });
+
+  test('keeps usage unknown when an omitted percentage has no weekly period', () => {
+    const quota = quotaFor(
+      weeklyConfig({ currentPeriod: { type: 'USAGE_PERIOD_TYPE_UNSPECIFIED' } }),
+      null
+    );
+
+    expect(quota.billing?.usagePercent).toBeNull();
+    expect(render(quota)).not.toContain('class="quotaPercent">100%</span>');
   });
 
   test('does not derive a weekly total or product remainder from partial usage', () => {
