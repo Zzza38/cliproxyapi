@@ -479,9 +479,24 @@ export function buildXaiBillingSummary(
   const summary = emptyXaiBillingSummary();
   const currentPeriod = config.currentPeriod ?? config.current_period ?? null;
   const periodType = resolveXaiPeriodType(currentPeriod);
-  const creditUsagePercent = normalizeNumberValue(
-    config.creditUsagePercent ?? config.credit_usage_percent
+  const productUsage = normalizeXaiProductUsage(
+    config.productUsage ?? config.product_usage,
+    'Product'
   );
+  const rawCreditUsagePercent = config.creditUsagePercent ?? config.credit_usage_percent;
+  // xAI serializes billing as proto3 JSON, which drops a zero-valued
+  // creditUsagePercent. grok.com's own usage view reads the omitted field as
+  // 0%, so an active weekly period without the field means nothing used yet,
+  // unless a product reports usage the total would have to include. A present
+  // but malformed value still stays unknown.
+  const omittedMeansZero =
+    periodType === 'weekly' && productUsage.every((item) => (item.usagePercent ?? 0) === 0);
+  const creditUsagePercent =
+    rawCreditUsagePercent === undefined || rawCreditUsagePercent === null
+      ? omittedMeansZero
+        ? 0
+        : null
+      : normalizeNumberValue(rawCreditUsagePercent);
   const periodStart =
     normalizeStringValue(currentPeriod?.start) ??
     normalizeStringValue(config.billingPeriodStart ?? config.billing_period_start) ??
@@ -490,11 +505,6 @@ export function buildXaiBillingSummary(
     normalizeStringValue(currentPeriod?.end) ??
     normalizeStringValue(config.billingPeriodEnd ?? config.billing_period_end) ??
     undefined;
-  const productUsage = normalizeXaiProductUsage(
-    config.productUsage ?? config.product_usage,
-    'Product'
-  );
-
   const monthlyLimitCents = normalizeXaiCentValue(config.monthlyLimit ?? config.monthly_limit);
   const usedCents = normalizeXaiCentValue(config.used);
   const onDemandCapCents = normalizeXaiCentValue(config.onDemandCap ?? config.on_demand_cap);
