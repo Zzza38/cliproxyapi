@@ -138,7 +138,8 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	// handlers no longer depend on legacy clients; pass nil slice initially
-	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, s.serverOptions...)
+	options := append(s.serverOptions, api.WithModelDiscovery(s.discoverClaudeModels))
+	s.server = api.NewServer(cfg, s.coreManager, s.accessManager, s.configPath, options...)
 	s.syncPluginRuntimeConfig(ctx)
 	if homeEnabled {
 		s.configRuntimeMu.Lock()

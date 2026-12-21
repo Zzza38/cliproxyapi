@@ -52,6 +52,8 @@ func TestClaudeCodeCLIBetas_MatchesClaudeCode2321Captures(t *testing.T) {
 	}{
 		{name: "fable-5-2 cli", body: claudeCode2321MainBody("claude-fable-5-2", "updates"), native: claudeCode2321MainBetas},
 		{name: "fable-5-1 cli", body: claudeCode2321MainBody("claude-fable-5-1", "updates"), native: claudeCode2321MainBetas},
+		{name: "opus-5-6 cli", body: claudeCode2321MainBody("claude-opus-5-6", "updates"), native: claudeCode2321MainBetas},
+		{name: "sonnet-5-6 cli", body: claudeCode2321MainBody("claude-sonnet-5-6", "updates"), native: claudeCode2321MainBetas},
 		{name: "opus-5-5 cli", body: claudeCode2321MainBody("claude-opus-5-5", "updates"), native: claudeCode2321MainBetas},
 		{name: "sonnet-5-5 cli", body: claudeCode2321MainBody("claude-sonnet-5-5", "updates"), native: claudeCode2321MainBetas},
 		{name: "haiku-5-5 cli", body: claudeCode2321MainBody("claude-haiku-5-5", "updates"), native: haiku55},

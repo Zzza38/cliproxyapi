@@ -27,6 +27,8 @@ import (
 // It manages the complete lifecycle including authentication, file watching, HTTP server,
 // and integration with various AI service providers.
 type Service struct {
+	claudeCatalogs sync.Map // auth ID -> *claudeCatalog
+
 	// cfg holds the current application configuration.
 	cfg *config.Config
 

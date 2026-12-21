@@ -96,6 +96,8 @@ func TestClaudeExecutor_Issue7000ModelAndChoiceBoundaries(t *testing.T) {
 	for _, tc := range []struct {
 		name, route, bodyModel, choice, normalized, want string
 	}{
+		{name: "opus 5.6", route: "claude-opus-5-6", choice: forced, want: auto},
+		{name: "sonnet 5.6", route: "claude-sonnet-5-6", choice: forced, want: auto},
 		{name: "opus date", route: "claude-opus-5-5-20260901", choice: forced, want: auto},
 		{name: "sonnet bracket", route: "claude-sonnet-5-5[1m]", choice: forced, want: auto},
 		{name: "high date bracket thinking suffix", route: "claude-opus-5-5-high-20260901[1m](high)", choice: forced, want: auto},

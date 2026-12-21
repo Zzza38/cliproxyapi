@@ -469,6 +469,9 @@ func setGenerateMetadata(meta map[string]any, rawJSON []byte) {
 // It holds a pool of clients to interact with the backend service and manages
 // load balancing, client selection, and configuration.
 type BaseAPIHandler struct {
+	// DiscoverModel optionally publishes newly available models before execution.
+	DiscoverModel func(context.Context, string)
+
 	runtimeMu sync.RWMutex
 
 	// AuthManager manages auth lifecycle and execution in the new architecture.

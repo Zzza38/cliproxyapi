@@ -379,6 +379,13 @@ var catalogRuntime struct {
 	home    bool
 }
 
+// LocalModelCatalogs reports whether the CLI disabled network model discovery.
+func LocalModelCatalogs() bool {
+	catalogRuntime.Lock()
+	defer catalogRuntime.Unlock()
+	return catalogRuntime.local
+}
+
 // SetLocalModelCatalogs sets the process default before the service starts.
 // Explicit catalog sources still take precedence over this default.
 func SetLocalModelCatalogs(local bool) {
