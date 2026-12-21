@@ -23,7 +23,7 @@ func TestIssue7000AntigravityClaudeStructuredOutputUsesPromptAndAutoTools(t *tes
 		"additionalProperties": false,
 	}
 
-	for _, model := range []string{"claude-opus-5-5-high", "claude-sonnet-5-5-high"} {
+	for _, model := range []string{"claude-opus-5-6-high", "claude-sonnet-5-6-high", "claude-opus-5-5-high", "claude-sonnet-5-5-high"} {
 		for _, tc := range []struct {
 			name    string
 			format  sdktranslator.Format

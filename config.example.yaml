@@ -14,6 +14,10 @@ config-version: 8
 # embedded catalogs, and normal mode uses the official remote sources.
 # Failed refreshes retain the last valid catalog; custom sources never fall back
 # to official URLs. Files and URLs are refreshed every 3 hours and on source changes.
+# On a miss for a versioned Claude model, first-party accounts can discover
+# newer releases in the same family via Anthropic's Models API. This also works
+# with a custom catalog. --local-model, Home and explicit per-key model lists
+# disable discovery. Credential exclusions and aliases still apply.
 # Home mode never loads the general catalog, even when explicitly configured.
 models:
   catalog: ""

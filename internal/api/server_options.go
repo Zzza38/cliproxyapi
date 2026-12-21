@@ -14,6 +14,7 @@ import (
 )
 
 type serverOptionConfig struct {
+	modelDiscovery        func(context.Context, string)
 	extraMiddleware       []gin.HandlerFunc
 	engineConfigurator    func(*gin.Engine)
 	routerConfigurator    func(*gin.Engine, *handlers.BaseAPIHandler, *config.Config)
@@ -51,6 +52,11 @@ func effectiveSDKConfig(cfg *config.Config) *config.SDKConfig {
 		sdkCfg.RequestLog = false
 	}
 	return &sdkCfg
+}
+
+// WithModelDiscovery lets the service refresh provider registrations on a model miss.
+func WithModelDiscovery(discover func(context.Context, string)) ServerOption {
+	return func(cfg *serverOptionConfig) { cfg.modelDiscovery = discover }
 }
 
 // WithMiddleware appends additional Gin middleware during server construction.
